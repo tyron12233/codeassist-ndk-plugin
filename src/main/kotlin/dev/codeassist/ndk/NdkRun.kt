@@ -1,5 +1,7 @@
 package dev.codeassist.ndk
 
+import dev.codeassist.ndk.cmake.CMakeOutput
+import dev.codeassist.ndk.cmake.CMakePlan
 import dev.ide.build.AlwaysRun
 import dev.ide.build.BuildContext
 import dev.ide.build.ProgramIo
@@ -48,8 +50,15 @@ class NdkRunTaskProvider(
     override fun tasksFor(module: Module): List<RunTaskSpec> {
         val facet = module.facets.get(NdkFacet.KEY) ?: return emptyList()
         if (module.type.id.startsWith("android")) return emptyList()
-        if (NativeMain.find(module, facet) == null) return emptyList()
+        if (!runs(module, facet)) return emptyList()
         return listOf(RunTaskSpec(ID_PREFIX + module.name, "Run ${module.name}", "run"))
+    }
+
+    private fun runs(module: Module, facet: NdkFacet): Boolean {
+        if (facet.cmake.isEmpty()) return NativeMain.find(module, facet) != null
+        // The picker cannot wait for a script to be read. Until one has been, a `main` in the sources is the guess.
+        val plan = toolchain()?.let { CMakeModules.lastKnown(Paths.get(module.dir.path), facet, it) } ?: return NativeMain.find(module, facet) != null
+        return NativeMain.program(plan, facet) != null
     }
 
     override fun actionFor(spec: RunTaskSpec, project: Project, module: Module, ctx: BuildContext): RunAction? {
@@ -57,6 +66,7 @@ class NdkRunTaskProvider(
         val facet = module.facets.get(NdkFacet.KEY) ?: return null
         val buildDir = ctx.env.buildDir(module)
         val ndkDir = buildDir.resolve("intermediates").resolve("ndk")
+        CMakeModules.remember(Paths.get(module.dir.path), buildDir)
 
         val link = NdkCompileTask(
             TaskName(":${module.name}:linkNativeProgram"), module, facet, buildDir, ndkDir.resolve("lib"),
@@ -215,8 +225,8 @@ internal class NativeLaunch(val command: List<String>, val environment: Map<Stri
          * Stage [built] where it can be run and say how to run it.
          *
          * On Android the copy goes under `java.io.tmpdir`, which ART points at the app's own cache directory
-         * in internal storage: the one place an app's file can be mapped executable. The C++ runtime is copied
-         * beside it when the program links it (`stl = c++_shared`), and `LD_LIBRARY_PATH` names that directory.
+         * in internal storage: the one place an app's file can be mapped executable. The shared libraries it
+         * was built with (the C++ runtime for `stl = c++_shared`, prebuilt ones) go beside it, and `LD_LIBRARY_PATH` names that directory.
          */
         fun prepare(built: Path, moduleName: String, launcher: Path?, abi: NdkAbi = NdkAbi.ARM64): NativeLaunch {
             val linker = systemLinker(abi)
@@ -228,8 +238,8 @@ internal class NativeLaunch(val command: List<String>, val environment: Map<Stri
                 Files.createDirectories(dir)
                 val copy = dir.resolve(built.fileName.toString())
                 Files.copy(built, copy, StandardCopyOption.REPLACE_EXISTING)
-                built.resolveSibling(CXX_SHARED).takeIf { Files.isRegularFile(it) }
-                    ?.let { Files.copy(it, dir.resolve(CXX_SHARED), StandardCopyOption.REPLACE_EXISTING) }
+                Files.list(built.parent).use { files -> files.filter { it.extension == "so" }.collect(Collectors.toList()) }
+                    .forEach { Files.copy(it, dir.resolve(it.fileName.toString()), StandardCopyOption.REPLACE_EXISTING) }
                 copy.toFile().setExecutable(true, false)
                 copy
             } else {
@@ -260,8 +270,6 @@ internal class NativeLaunch(val command: List<String>, val environment: Map<Stri
             runCatching { android.os.Build.VERSION.SDK_INT }.getOrDefault(0).let { it == 0 || it >= 29 }
 
         private fun safeName(name: String) = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
-
-        private const val CXX_SHARED = "libc++_shared.so"
     }
 }
 
@@ -275,6 +283,10 @@ internal object NativeMain {
 
     /** Per file, its modification time and whether it defined `main` then; the Run picker asks often. */
     private val cache = ConcurrentHashMap<Path, Pair<Long, Boolean>>()
+
+    /** The program of a CMake project that Run starts: the one named as the module's library is, or else its first. */
+    fun program(plan: CMakePlan, facet: NdkFacet): CMakeOutput? =
+        plan.programs.firstOrNull { it.name == facet.libraryName } ?: plan.programs.firstOrNull()
 
     /** The first source under [facet]'s directories that defines `main`, or null. */
     fun find(module: Module, facet: NdkFacet): Path? {

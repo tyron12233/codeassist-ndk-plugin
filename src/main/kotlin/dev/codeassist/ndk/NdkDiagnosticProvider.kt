@@ -53,12 +53,13 @@ class NdkDiagnosticProvider(
         NdkFlags.remember(target.module.dir.path, facet)
         dev.codeassist.ndk.jni.JniModules.remember(target.module)
 
-        // The facet is part of the key: changing the standard changes what parses, and answering from a
-        // cache filled under the old one would leave the editor a version behind the file.
-        val key = target.file.path to (text.hashCode() * 31 + facet.hashCode())
+        // The flags are part of the key: changing the standard, or the CMake script, changes what parses, and
+        // answering from a cache filled under the old ones would leave the editor a version behind the file.
+        val moduleDir = Paths.get(target.module.dir.path)
+        val cpp = NdkPlugin.CPP_SUFFIXES.any { path.fileName.toString().endsWith(it) }
+        val key = target.file.path to (text.hashCode() * 31 + CMakeModules.stamp(moduleDir, facet).hashCode())
         synchronized(this) { if (cachedKey == key) return cached }
 
-        val cpp = NdkPlugin.CPP_SUFFIXES.any { path.fileName.toString().endsWith(it) }
         // killableTool, not a plain withContext(IO): the engine cancels this pass as soon as the user types
         // again, and the compiler it launched has to stop with it rather than finish a check nobody will see.
         val result = killableTool { cancellation ->
@@ -68,7 +69,7 @@ class NdkDiagnosticProvider(
             when (toolchain.prepare()) {
                 is NdkToolchain.Status.Unavailable -> null
                 is NdkToolchain.Status.Ready ->
-                    toolchain.syntaxCheck(path, text, cpp, NdkFlags.editor(facet, toolchain, cpp), cancellation)
+                    toolchain.syntaxCheck(path, text, cpp, NdkFlags.editor(path, moduleDir, facet, toolchain, cpp), cancellation)
             }
         } ?: return emptyList()
 

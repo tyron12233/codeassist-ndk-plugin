@@ -40,7 +40,7 @@ class NdkRunDeviceTest {
 
     @AfterEach
     fun tearDown() {
-        if (::work.isInitialized) work.toFile().deleteRecursively()
+        if (::work.isInitialized) deleteTree(work)
     }
 
     /** Compile [source] with the bundled clang the way the build does, 16 KB-aligned. */

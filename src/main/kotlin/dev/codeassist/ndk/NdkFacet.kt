@@ -7,9 +7,9 @@ import dev.ide.model.FacetKey
 /**
  * A module's native configuration, as a `[ndk]` table in its `module.toml`.
  *
- * This is the whole build configuration, declared rather than scripted. There is no CMakeLists to parse and
- * no second build system to drive: the plugin reads these fields and calls clang, which is the only reason
- * a C++ build can happen on a phone at all without shipping CMake and ninja alongside the compiler.
+ * This is the build configuration, declared rather than scripted: the plugin reads these fields and calls clang,
+ * which is the only reason a C++ build can happen on a phone at all without shipping CMake and ninja alongside the
+ * compiler. A project that has a CMakeLists.txt names it in [cmake], and the plugin reads that the same way.
  *
  * Everything has a default that builds something sensible, so a module that names the facet and nothing else
  * still compiles `src/main/cpp` into a shared library for this device's ABI.
@@ -63,8 +63,24 @@ data class NdkFacet(
     /** Extra flags, appended after everything the facet derives, so they win. */
     val compilerFlags: List<String> = emptyList(),
 
+    /** Directories to look for headers in, relative to the module: a library's `include`, a sibling module's. */
+    val includeDirs: List<String> = emptyList(),
+
     /** Libraries to link, named the way `-l` takes them: `log`, `android`, `GLESv2`. */
     val linkLibraries: List<String> = listOf("log"),
+
+    /**
+     * Extra flags for the link, as clang takes them: `-Wl,--gc-sections`,
+     * `-Wl,--version-script=src/main/cpp/exports.map`. A path in one is relative to the module.
+     */
+    val linkerFlags: List<String> = emptyList(),
+
+    /**
+     * Libraries that are already built, `.so` or `.a`, relative to the module. `{abi}` stands for the ABI being
+     * built: `libs/{abi}/libpng.so`. A shared one is linked against and packaged; a static one becomes part of
+     * the module's own library.
+     */
+    val prebuiltLibraries: List<String> = emptyList(),
 
     /**
      * Build this module as a **NativeActivity**: an app with no Java at all, whose entry point is
@@ -79,6 +95,19 @@ data class NdkFacet(
      * `android.app.lib_name`, so [libraryName] and that value are one setting in two files.
      */
     val nativeActivity: Boolean = false,
+
+    /**
+     * A `CMakeLists.txt` that says what to build, relative to the module: `src/main/cpp/CMakeLists.txt`. Empty builds
+     * every source under [sourceDirs] into one library.
+     *
+     * The plugin reads the script itself, the part of the language that names sources, flags and libraries (see
+     * `cmake/CMakeProject.kt`), and anything it cannot follow fails the build at its line. Of the settings here,
+     * [abis], [minSdk], [stl], [optimization] and [compilerFlags] still apply; the script decides the rest.
+     */
+    val cmake: String = "",
+
+    /** What `cmake` would be given on its command line: `-DWITH_AUDIO=OFF`, `-DCMAKE_BUILD_TYPE=Debug`. */
+    val cmakeArguments: List<String> = emptyList(),
 ) : Facet {
     override val key get() = KEY
 
@@ -114,8 +143,13 @@ object NdkFacetCodec : FacetCodec<NdkFacet> {
         "stl" to facet.stl,
         "optimization" to facet.optimization,
         "compilerFlags" to facet.compilerFlags,
+        "includeDirs" to facet.includeDirs,
         "linkLibraries" to facet.linkLibraries,
+        "linkerFlags" to facet.linkerFlags,
+        "prebuiltLibraries" to facet.prebuiltLibraries,
         "nativeActivity" to facet.nativeActivity,
+        "cmake" to facet.cmake,
+        "cmakeArguments" to facet.cmakeArguments,
     )
 
     override fun decode(values: Map<String, Any?>): NdkFacet {
@@ -130,8 +164,14 @@ object NdkFacetCodec : FacetCodec<NdkFacet> {
             stl = values.string("stl", defaults.stl),
             optimization = values.string("optimization", defaults.optimization),
             compilerFlags = values.strings("compilerFlags", defaults.compilerFlags),
+            includeDirs = values.strings("includeDirs", defaults.includeDirs),
             linkLibraries = values.strings("linkLibraries", defaults.linkLibraries),
+            // Not split when written as one string: `-Wl,-z,defs` has commas of its own.
+            linkerFlags = values.flags("linkerFlags"),
+            prebuiltLibraries = values.strings("prebuiltLibraries", defaults.prebuiltLibraries),
             nativeActivity = values.bool("nativeActivity", defaults.nativeActivity),
+            cmake = values.string("cmake", defaults.cmake),
+            cmakeArguments = values.flags("cmakeArguments"),
         )
     }
 
@@ -150,6 +190,11 @@ object NdkFacetCodec : FacetCodec<NdkFacet> {
         // TOML gives a number, but a hand-edited file often quotes it, and refusing that would be pedantry.
         is String -> v.trim().toIntOrNull() ?: default
         else -> default
+    }
+
+    private fun Map<String, Any?>.flags(key: String): List<String> = when (val v = this[key]) {
+        is String -> v.split(' ').filter(String::isNotEmpty)
+        else -> strings(key, emptyList())
     }
 
     /**

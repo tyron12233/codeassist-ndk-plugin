@@ -100,7 +100,8 @@ class NativeConsoleTemplate : ProjectTemplate {
         - `app/src/main/cpp/$file` holds `main`. Add more `.c`/`.cpp` files and headers beside it; all of
           them are compiled and linked into the program.
         - The `[ndk]` table in `app/module.toml` is the build configuration (this project was created with
-          `$standard`). `linkLibraries` adds `-l` libraries, `compilerFlags` anything else.
+          `$standard`). `linkLibraries` adds `-l` libraries, `prebuiltLibraries` files you
+          already have, `includeDirs` header folders, `compilerFlags` and `linkerFlags` anything else.
         - The program runs in a terminal, so a prompt without a newline shows before it reads, as it would
           in a shell. Stop ends it.
     """.trimIndent() + "\n"

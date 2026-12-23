@@ -117,7 +117,7 @@ class NdkToolchain(
         try {
             // A partial unpack from an interrupted first run must not read as a complete one; the stamp is
             // written last, and a previous attempt's tree is dropped rather than merged into.
-            if (root.exists()) root.toFile().deleteRecursively()
+            deleteTree(root)
             Files.createDirectories(root)
 
             var files = 0
@@ -486,6 +486,10 @@ class NdkToolchain(
      * `System.loadLibrary` with "cannot locate symbol", because nothing provided `std::` or `operator new`.
      * `--no-undefined` is the guard against that whole class: an unresolved symbol is a link error here, with
      * its name, instead of a crash on the device.
+     *
+     * [flags] are the module's own, after the ones derived here so that they win; a relative path in one is
+     * looked up from [workingDir]. [inputs] go after [objects] as they are: libraries
+     * somebody else built (see [prebuiltArguments]), more objects.
      */
     fun linkShared(
         objects: List<Path>,
@@ -495,8 +499,11 @@ class NdkToolchain(
         stl: String = "c++_static",
         abi: NdkAbi = hostAbi,
         minSdk: Int = API_LEVEL,
+        flags: List<String> = emptyList(),
+        inputs: List<String> = emptyList(),
+        workingDir: Path? = null,
         cancellation: ToolCancellation? = null,
-    ): ToolResult = link(objects, output, libs, cpp, stl, shared = true, abi, minSdk, cancellation)
+    ): ToolResult = link(objects, output, libs, cpp, stl, shared = true, abi, minSdk, flags, inputs, workingDir, cancellation)
 
     /**
      * Link [objects] into a program at [output], for Run.
@@ -514,8 +521,11 @@ class NdkToolchain(
         stl: String = "c++_static",
         abi: NdkAbi = hostAbi,
         minSdk: Int = API_LEVEL,
+        flags: List<String> = emptyList(),
+        inputs: List<String> = emptyList(),
+        workingDir: Path? = null,
         cancellation: ToolCancellation? = null,
-    ): ToolResult = link(objects, output, libs, cpp, stl, shared = false, abi, minSdk, cancellation)
+    ): ToolResult = link(objects, output, libs, cpp, stl, shared = false, abi, minSdk, flags, inputs, workingDir, cancellation)
 
     private fun link(
         objects: List<Path>,
@@ -526,6 +536,9 @@ class NdkToolchain(
         shared: Boolean,
         abi: NdkAbi,
         minSdk: Int,
+        flags: List<String>,
+        inputs: List<String>,
+        workingDir: Path?,
         cancellation: ToolCancellation?,
     ): ToolResult {
         val driver = driver ?: return ToolResult(false, "no compiler for this device's ABI")
@@ -553,13 +566,24 @@ class NdkToolchain(
                 if (minSdk < GNU_HASH_API) add("-Wl,--hash-style=both")
                 // --ld-path, not -fuse-ld=lld: there is no `ld.lld` on any PATH here, only the file we ship.
                 add("--ld-path=$linker")
+                addAll(flags)
                 objects.forEach { add(it.toString()) }
+                addAll(inputs)
                 libs.forEach { add("-l$it") }
                 add("-o"); add(output.toString())
             },
+            workingDir = workingDir,
             cancellation = cancellation,
         )
     }
+
+    /**
+     * How a library that is already built is named to the linker. A shared one goes by its file name: given as a
+     * path, one built without a soname has that path recorded in the output, and the phone then looks for it there.
+     */
+    fun prebuiltArguments(library: Path): List<String> =
+        if (library.fileName.toString().endsWith(".a")) listOf(library.toString())
+        else listOf("-L${library.parent}", "-l:${library.fileName}")
 
     /**
      * The Run launcher (`libndkrun.so`, tools/ndk-toolchain/daemon/ndkrun.c), which runs a program in a
@@ -588,6 +612,15 @@ class NdkToolchain(
         }
     }
 
+    val sysroot: Path get() = root.resolve("sysroot")
+
+    /** Whether `libatomic` came with the toolchain: the NDK has it, the packaged one leaves it out. */
+    fun hasAtomic(abi: NdkAbi): Boolean = ATOMIC_DIRS.getValue(abi)
+        .let { root.resolve("lib-clang").resolve(LLVM_MAJOR).resolve("lib/linux").resolve(it).resolve("libatomic.a") }.let { Files.isRegularFile(it) }
+
+    /** Where the compiler's own headers (`stddef.h`, `arm_neon.h`) are. */
+    val compilerIncludes: Path get() = root.resolve("lib-clang").resolve(LLVM_MAJOR).resolve("include")
+
     /**
      * The flags every invocation needs.
      *
@@ -599,7 +632,7 @@ class NdkToolchain(
     private fun commonFlags(abi: NdkAbi = hostAbi): List<String> = listOf(
         "--target=${abi.target}",
         "-resource-dir", root.resolve("lib-clang").resolve(LLVM_MAJOR).toString(),
-        "--sysroot", root.resolve("sysroot").toString(),
+        "--sysroot", sysroot.toString(),
     ) + abi.extraFlags
 
     private fun run(
@@ -666,6 +699,8 @@ class NdkToolchain(
     }
 
     companion object {
+        private val ATOMIC_DIRS = mapOf(NdkAbi.ARM64 to "aarch64", NdkAbi.ARM32 to "arm", NdkAbi.X86 to "i386", NdkAbi.X86_64 to "x86_64")
+
         /** Kills a tool that outlives its timeout. One daemon thread for every toolchain; it only ever waits. */
         private val WATCHDOG: ScheduledExecutorService = Executors.newSingleThreadScheduledExecutor { r ->
             Thread(r, "ndk-tool-watchdog").apply { isDaemon = true }

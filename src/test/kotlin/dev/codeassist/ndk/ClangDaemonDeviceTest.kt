@@ -45,7 +45,7 @@ class ClangDaemonDeviceTest {
     @AfterEach
     fun tearDown() {
         if (::daemon.isInitialized) daemon.stop()
-        if (::work.isInitialized) work.toFile().deleteRecursively()
+        if (::work.isInitialized) deleteTree(work)
     }
 
     private fun args(cpp: Boolean = true) = buildList {

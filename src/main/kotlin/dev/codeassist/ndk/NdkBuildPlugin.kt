@@ -1,5 +1,10 @@
 package dev.codeassist.ndk
 
+import dev.codeassist.ndk.cmake.CMakeException
+import dev.codeassist.ndk.cmake.CMakeLink
+import dev.codeassist.ndk.cmake.CMakeOutput
+import dev.codeassist.ndk.cmake.CMakeOutputKind
+import dev.codeassist.ndk.cmake.CMakePlan
 import dev.ide.build.BuildConfiguration
 import dev.ide.build.BuildDiagnostic
 import dev.ide.build.BuildGoal
@@ -22,6 +27,8 @@ import dev.ide.platform.log.Logger
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.util.concurrent.ConcurrentHashMap
 import java.util.stream.Collectors
 import kotlin.io.path.extension
 
@@ -56,6 +63,7 @@ class NdkBuildPlugin(
             val facet = module.facets.get(NdkFacet.KEY) ?: continue
             val taskName = TaskName(":${module.name}:compileNative")
             val buildDir = config.env.buildDir(module)
+            CMakeModules.remember(Paths.get(module.dir.path), buildDir)
 
             // The library is build output, so it goes under the build directory and is declared to whatever
             // packages it. A host older than SPI 3.1.0 has no such declaration and packages only the module's
@@ -147,13 +155,72 @@ internal class NdkCompileTask(
         }
         .sorted()
 
+    /** The module's prebuilt libraries for [abi], whether or not they are there. */
+    private fun prebuilt(abi: String): List<Path> =
+        facet.prebuiltLibraries.map { moduleDir.resolve(it.replace("{abi}", abi)).normalize() }.distinct()
+
+    /** Where a shared prebuilt library is put to be packaged, or null when [library] is packaged already. */
+    private fun packagedCopy(library: Path, abi: String): Path? {
+        val name = library.fileName.toString()
+        if (name.endsWith(".a")) return null
+        // The Android merge takes the module's own jniLibs, and would find the library twice.
+        if (!executable && Files.isRegularFile(moduleDir.resolve("src/main/jniLibs").resolve(abi).resolve(name))) return null
+        return directoryFor(abi).resolve(name)
+    }
+
+    /** Files the linker flags name, such as a version script: changing one has to link again. */
+    private fun linkerFiles(): List<Path> = facet.linkerFlags
+        .flatMap { it.split(',', '=') }
+        .filter { it.isNotEmpty() && !it.startsWith("-") }
+        .mapNotNull { runCatching { moduleDir.resolve(it) }.getOrNull() }
+        .filter { Files.isRegularFile(it) }
+
+    private fun fingerprint(file: Path): String = "$file@${NativeIncremental.modified(file)}:${runCatching { Files.size(file) }.getOrNull()}"
+
+    /** Where what is built for [abi] goes: the libraries to package, or the program with those it loads. */
+    private fun directoryFor(abi: String): Path = (executableDir ?: libDir).resolve(abi)
+
     internal fun outputFor(abi: String): Path =
-        executableDir?.resolve(abi)?.resolve(module.name) ?: libDir.resolve(abi).resolve("lib${facet.libraryName}.so")
+        directoryFor(abi).resolve(if (executable) module.name else "lib${facet.libraryName}.so")
+
+    private fun outputFor(output: CMakeOutput, abi: String): Path =
+        if (output.kind == CMakeOutputKind.EXECUTABLE) outputFor(abi) else directoryFor(abi).resolve(output.fileName)
+
+    /** What the module's CMake script builds for [abi]: its libraries, or the one program Run starts. */
+    private fun planned(toolchain: NdkToolchain, abi: NdkAbi): CMakePlan {
+        // Asked for its inputs, its work and its outputs, a task would read the same scripts several times over.
+        plans[abi]?.let { (plan, at) -> if (System.nanoTime() - at < PLAN_LIFE_NS) return plan }
+        return readPlan(toolchain, abi).also { plans[abi] = it to System.nanoTime() }
+    }
+
+    private val plans = ConcurrentHashMap<NdkAbi, Pair<CMakePlan, Long>>()
+
+    private fun readPlan(toolchain: NdkToolchain, abi: NdkAbi): CMakePlan {
+        val plan = CMakeModules.plan(moduleDir, facet, toolchain, abi, programs = executable)
+        val roots = if (executable) listOfNotNull(NativeMain.program(plan, facet)) else plan.libraries
+        return plan.copy(outputs = plan.neededBy(roots))
+    }
+
+    private fun prebuilt(plan: CMakePlan): List<Path> =
+        plan.outputs.flatMap { it.links }.mapNotNull { (it as? CMakeLink.Prebuilt)?.path }.distinct()
+
+    /** The ABIs to build: a program (Run) only for the device it is started on. */
+    private fun targets(toolchain: NdkToolchain): List<NdkAbi> =
+        if (executable) listOf(toolchain.hostAbi) else facet.abis.mapNotNull { NdkAbi.byName(it) }.distinct()
 
     private val objRoot: Path get() = buildDir.resolve("intermediates").resolve("ndk").resolve("obj")
 
     override val inputs: TaskInputs
         get() = TaskInputsImpl().apply {
+            if (facet.cmake.isNotEmpty()) toolchain()?.let { tc ->
+                for (abi in targets(tc)) {
+                    // A script that cannot be read is the task's to report; here it only has to differ from one that can.
+                    val plan = runCatching { planned(tc, abi) }.getOrElse { property("cmake:${abi.abiName}", it.toString()); null } ?: continue
+                    property("cmake:${abi.abiName}", plan.outputs.toString())
+                    plan.outputs.flatMap { it.units }.forEach { property("src:${it.source}", NativeIncremental.modified(it.source)) }
+                    prebuilt(plan).forEach { property("lib:$it", fingerprint(it)) }
+                }
+            }
             sources().forEach { property("src:$it", NativeIncremental.modified(it)) }
             // A header is an input as much as a source is: editing only `values.h` has to rebuild every file
             // that includes it, and without this the task is up to date and the APK keeps the old library.
@@ -169,19 +236,31 @@ internal class NdkCompileTask(
             // The configuration is an input too: changing the C++ standard or the optimization level has to
             // rebuild even though not a byte of source moved.
             property("facet", NdkFacetCodec.encode(facet).toString())
+            facet.abis.flatMap(::prebuilt).plus(linkerFiles()).forEach { property("lib:$it", fingerprint(it)) }
             property("libDir", libDir.toString())
             property("executableDir", executableDir?.toString())
         }
 
     override val outputs: TaskOutputs
         get() = TaskOutputsImpl().apply {
-            facet.abis.forEach { abi -> filePath("so:$abi", outputFor(abi)) }
+            if (facet.cmake.isNotEmpty()) {
+                val tc = toolchain() ?: return@apply
+                for (abi in targets(tc)) {
+                    val plan = runCatching { planned(tc, abi) }.getOrNull() ?: continue
+                    plan.outputs.filter { it.kind != CMakeOutputKind.OBJECTS }.forEach { filePath("so:${abi.abiName}:${it.name}", outputFor(it, abi.abiName)) }
+                }
+                return@apply
+            }
+            facet.abis.forEach { abi ->
+                filePath("so:$abi", outputFor(abi))
+                prebuilt(abi).mapNotNull { packagedCopy(it, abi) }.forEach { filePath("lib:$abi:${it.fileName}", it) }
+            }
         }
 
     override suspend fun execute(ctx: TaskContext): TaskResult {
         ctx.checkCanceled()
-        val sources = sources()
-        if (sources.isEmpty()) {
+        val sources = if (facet.cmake.isEmpty()) sources() else emptyList()
+        if (sources.isEmpty() && facet.cmake.isEmpty()) {
             // Not a failure: a module can carry the facet before anyone has written any C++ into it.
             ctx.logger()("ndk: no C or C++ sources under ${facet.sourceDirs.joinToString()} — nothing to build")
             removeStaleLibraries(ctx, emptyList())
@@ -197,7 +276,7 @@ internal class NdkCompileTask(
         // A library is built for every ABI the module asks for. A program (Run) is built for exactly one: the
         // device's own, because it is started here and nothing else can run. An ABI the toolchain does not know
         // is reported rather than dropped, so the user is not left wondering why the APK lacks a lib directory.
-        val buildable: List<NdkAbi> = if (executable) listOf(toolchain.hostAbi) else facet.abis.mapNotNull { NdkAbi.byName(it) }.distinct()
+        val buildable = targets(toolchain)
         if (!executable) {
             facet.abis.filter { NdkAbi.byName(it) == null }.forEach {
                 ctx.diagnostics.report(
@@ -214,7 +293,8 @@ internal class NdkCompileTask(
         if (facet.minSdk > NdkToolchain.API_LEVEL) {
             ctx.logger()("ndk: building for API ${NdkToolchain.API_LEVEL}, the newest this toolchain has libraries for (minSdk is ${facet.minSdk}); functions added later are not available")
         }
-        removeStaleLibraries(ctx, buildable)
+        if (facet.cmake.isNotEmpty()) return buildCMake(ctx, toolchain, version, buildable)
+        removeStaleLibraries(ctx, buildable.flatMap { abi -> listOf(outputFor(abi.abiName)) + prebuilt(abi.abiName).mapNotNull { packagedCopy(it, abi.abiName) } })
 
         for (abi in buildable) {
             ctx.checkCanceled()
@@ -247,14 +327,14 @@ internal class NdkCompileTask(
     }
 
     /**
-     * Delete the libraries an earlier configuration of the module left in the build directory: those of an ABI no
-     * longer in [current], and those under an older [NdkFacet.libraryName]. Everything there is packaged, so a
+     * Delete the libraries an earlier configuration of the module left in the build directory, which are those not
+     * among [current]: of an ABI it no longer names, or under an older [NdkFacet.libraryName]. Everything there is packaged, so a
      * library this build does not make would ship beside the one it does.
      */
-    private fun removeStaleLibraries(ctx: TaskContext, current: List<NdkAbi>) {
+    private fun removeStaleLibraries(ctx: TaskContext, current: List<Path>) {
         // On an old host the output goes to `src/main/jniLibs`, where a library may be the user's own.
         if (executable || writesToSources || !Files.isDirectory(libDir)) return
-        val keep = current.flatMapTo(HashSet()) { listOf(outputFor(it.abiName), libDir.resolve(it.abiName).resolve(CXX_SHARED)) }
+        val keep = current.toSet() + current.map { it.resolveSibling(CXX_SHARED) }
         val stale = Files.walk(libDir).use { walk -> walk.filter { Files.isRegularFile(it) && it !in keep }.collect(Collectors.toList()) }
         for (file in stale) {
             runCatching { Files.delete(file) }
@@ -276,18 +356,147 @@ internal class NdkCompileTask(
         val abi = target.abiName
         val objDir = objRoot.resolve(abi)
 
+        val prebuilt = prebuilt(abi)
+        prebuilt.firstOrNull { !Files.isRegularFile(it) }?.let {
+            return cannotBuild(ctx, "prebuiltLibraries names ${moduleDir.relativize(it)}, which is not there. Add the $abi build of it, or take $abi out of abis")
+        }
+        prebuilt.firstOrNull { it.fileName == outputFor(abi).fileName }?.let {
+            return cannotBuild(ctx, "the prebuilt library ${it.fileName} has the name of the one this module builds")
+        }
+
         // The glue is compiled into the app rather than linked: the NDK ships it as source for exactly that.
         val glue = if (facet.nativeActivity) toolchain.nativeAppGlueDir?.resolve("android_native_app_glue.c") else null
-        val units = sources.map { it to objectKey(it) } +
-            listOfNotNull(glue?.takeIf { Files.isRegularFile(it) }?.let { it to "_glue/${it.fileName}" })
+        val flags = listOf(true, false).associateWith { NdkFlags.build(moduleDir, facet, toolchain, cpp = it, target) }
+        val units = (sources.map { it to objectKey(it) } +
+            listOfNotNull(glue?.takeIf { Files.isRegularFile(it) }?.let { it to "_glue/${it.fileName}" }))
+            .map { (source, key) -> (source.extension.lowercase() != "c").let { cpp -> SourceUnit(source, key, cpp, flags.getValue(cpp)) } }
 
+        val reported = HashSet<ClangDiagnostics.Located>()
+        val compiled = compile(ctx, toolchain, version, target, objDir, units, reported)
+        compiled.failure?.let { return it }
+        val linked = link(
+            ctx, toolchain, version, target, objDir, compiled, reported, outputFor(abi), program = executable,
+            // Linking through the C++ driver is what brings the runtime in, so it follows the sources, not a flag.
+            cpp = units.any { it.cpp }, stl = facet.stl, flags = facet.linkerFlags,
+            inputs = prebuilt.flatMap { toolchain.prebuiltArguments(it) }, libraries = facet.linkLibraries, watched = prebuilt + linkerFiles(),
+        )
+        return linked ?: packagePrebuilt(ctx, prebuilt, abi)
+    }
+
+    /** Build what the module's CMake script declares, for every one of [abis]. */
+    private fun buildCMake(ctx: TaskContext, toolchain: NdkToolchain, version: String, abis: List<NdkAbi>): TaskResult {
+        val plans = LinkedHashMap<NdkAbi, CMakePlan>()
+        for (abi in abis) {
+            ctx.checkCanceled()
+            plans[abi] = try {
+                planned(toolchain, abi)
+            } catch (e: CMakeException) {
+                ctx.diagnostics.report(
+                    BuildDiagnostic(
+                        severity = BuildSeverity.ERROR,
+                        message = "CMake: ${e.reason}",
+                        source = "ndk",
+                        location = DiagnosticLocation(e.file, e.line, 1),
+                    )
+                )
+                return TaskResult.Failed("ndk: ${Paths.get(e.file).fileName}:${e.line}: ${e.reason}")
+            }
+        }
+        plans.values.first().messages.forEach { ctx.logger()("cmake: $it") }
+        removeStaleLibraries(ctx, plans.flatMap { (abi, plan) ->
+            plan.libraries.map { outputFor(it, abi.abiName) } + prebuilt(plan).mapNotNull { packagedCopy(it, abi.abiName) }
+        })
+        if (plans.values.all { it.outputs.isEmpty() }) {
+            if (executable) return cannotBuild(ctx, "${facet.cmake} declares no program to run")
+            ctx.logger()("ndk: ${facet.cmake} declares no shared library, so there is nothing to package")
+            return TaskResult.Success
+        }
+        for ((abi, plan) in plans) buildPlan(ctx, toolchain, version, abi, plan)?.let { return it }
+        return TaskResult.Success
+    }
+
+    private fun buildPlan(ctx: TaskContext, toolchain: NdkToolchain, version: String, target: NdkAbi, plan: CMakePlan): TaskResult? {
+        val abi = target.abiName
+        val stl = CMakeModules.stl(facet)
+        val targetsDir = objRoot.resolve(abi).resolve("cmake")
+        // Each target has its own objects: two can compile one source with different flags.
+        fun objectsOf(name: String) = targetsDir.resolve(name.replace(Regex("[^A-Za-z0-9._+-]"), "_"))
+        val reported = HashSet<ClangDiagnostics.Located>()
+        val compiled = HashMap<String, Compiled>()
+        val byName = plan.outputs.associateBy { it.name }
+
+        for (output in plan.outputs) {
+            ctx.checkCanceled()
+            val objDir = objectsOf(output.name)
+            val units = output.units.map { SourceUnit(it.source, objectKey(it.source), it.cpp, NdkFlags.cmake(facet, it.flags, target)) }
+            val own = compile(ctx, toolchain, version, target, objDir, units, reported)
+            own.failure?.let { return it }
+            compiled[output.name] = own
+            if (output.kind == CMakeOutputKind.OBJECTS) continue
+
+            val inputs = ArrayList<String>()
+            val watched = ArrayList<Path>()
+            var changed = own.changed
+            for (l in output.links) when (l) {
+                is CMakeLink.Objects -> {
+                    val part = compiled.getValue(l.name)
+                    changed = changed || part.changed
+                    watched += part.objects
+                    // As in an archive, an object between these is linked only if something refers to it.
+                    if (!l.whole) inputs += "-Wl,--start-lib"
+                    part.objects.forEach { inputs += it.toString() }
+                    if (!l.whole) inputs += "-Wl,--end-lib"
+                }
+                is CMakeLink.Shared -> outputFor(byName.getValue(l.name), abi).let { watched.add(it); inputs += toolchain.prebuiltArguments(it) }
+                is CMakeLink.Prebuilt -> { watched.add(l.path); inputs += toolchain.prebuiltArguments(l.path) }
+                is CMakeLink.Argument -> inputs += l.text
+            }
+            val out = outputFor(output, abi)
+            val program = output.kind == CMakeOutputKind.EXECUTABLE
+            link(
+                ctx, toolchain, version, target, objDir, Compiled(own.objects, changed), reported, out, program, output.cpp, stl,
+                flags = output.linkFlags + if (program) emptyList() else listOf("-Wl,-soname,${out.fileName}"),
+                inputs = inputs, libraries = emptyList(), watched = watched,
+            )?.let { return it }
+        }
+        if (Files.isDirectory(targetsDir)) {
+            // Run and the build have different targets of one script, so only what neither has is left over.
+            writeStamp(targetsDir.resolve(if (executable) "run.targets" else "build.targets"), plan.outputs.joinToString("\n") { objectsOf(it.name).fileName.toString() })
+            val current = listOf("run.targets", "build.targets").flatMap { readStamp(targetsDir.resolve(it)).orEmpty().lines() }.toSet()
+            Files.list(targetsDir).use { it.collect(Collectors.toList()) }
+                .filter { Files.isDirectory(it) && it.fileName.toString() !in current }.forEach(::deleteTree)
+        }
+        return packagePrebuilt(ctx, prebuilt(plan), abi)
+    }
+
+    /** One source to compile: [key] is where under the object directory its object goes. */
+    private class SourceUnit(val source: Path, val key: String, val cpp: Boolean, val flags: List<String>)
+
+    private class Compiled(val objects: List<Path>, val changed: Boolean, val failure: TaskResult? = null)
+
+    /**
+     * The flags [units] are compiled with, as text to compare with the last build's. Those most sources of a language
+     * share are there once, so that adding a source does not compile the others again.
+     */
+    private fun flagsStamp(units: List<SourceUnit>): String = units.groupBy { it.cpp }.toSortedMap().values.joinToString("\n") { language ->
+        val groups = language.groupBy { it.flags }
+        val common = groups.maxByOrNull { it.value.size }!!.key
+        (listOf(common.joinToString("\n")) + language.filter { it.flags != common }.map { it.key + "\n" + it.flags.joinToString("\n") }).joinToString("\n--\n")
+    }
+
+    /** Compile what changed of [units] into [objDir]. */
+    private fun compile(
+        ctx: TaskContext,
+        toolchain: NdkToolchain,
+        version: String,
+        target: NdkAbi,
+        objDir: Path,
+        units: List<SourceUnit>,
+        reported: MutableSet<ClangDiagnostics.Located>,
+    ): Compiled {
         // Flags change what every object contains, so a different set of them invalidates all of them. The
         // compiler's version is part of it: an updated plugin brings an updated clang.
-        val compileStamp = buildString {
-            appendLine(version)
-            appendLine(NdkFlags.build(facet, toolchain, cpp = true, target).joinToString(" "))
-            appendLine(NdkFlags.build(facet, toolchain, cpp = false, target).joinToString(" "))
-        }
+        val compileStamp = version + "\n" + flagsStamp(units)
         val compileStampFile = objDir.resolve("compile.stamp")
         if (readStamp(compileStampFile) != compileStamp) {
             deleteTree(objDir)
@@ -297,74 +506,88 @@ internal class NdkCompileTask(
             writeStamp(compileStampFile, compileStamp)
         }
 
-        val objects = ArrayList<Path>()
-        val stale = units.filter { (source, key) ->
-            val obj = objDir.resolve("$key.o")
-            NativeIncremental.isStale(source, obj, depFileFor(obj))
+        val stale = units.filter { u ->
+            val obj = objDir.resolve("${u.key}.o")
+            NativeIncremental.isStale(u.source, obj, depFileFor(obj))
         }
         if (stale.isNotEmpty()) {
-            ctx.logger()("ndk: compiling ${stale.size} of ${units.size} source(s) for $abi")
+            ctx.logger()("ndk: compiling ${stale.size} of ${units.size} source(s) for ${target.abiName}")
+            ctx.progress.report(0.0, "Compiling ${stale.first().source.fileName}")
         }
         var done = 0
         var failed: Path? = null
-        val reported = HashSet<ClangDiagnostics.Located>()
-        if (stale.isNotEmpty()) ctx.progress.report(0.0, "Compiling ${stale.first().first.fileName}")
         ToolPool.run(
             stale, ToolPool.workers(), ctx::checkCanceled,
-            work = { (source, key), cancellation ->
-                val obj = objDir.resolve("$key.o")
-                val isCpp = source.extension.lowercase() != "c"
-                toolchain.compile(
-                    source, obj, cpp = isCpp,
-                    extraFlags = NdkFlags.build(facet, toolchain, isCpp, target),
-                    depFile = depFileFor(obj),
-                    abi = target,
-                    cancellation = cancellation,
-                )
+            work = { u, cancellation ->
+                val obj = objDir.resolve("${u.key}.o")
+                toolchain.compile(u.source, obj, u.cpp, u.flags, depFileFor(obj), target, cancellation)
             },
-        ) { (source, key), compiled ->
+        ) { u, compiled ->
             done++
             // A real fraction rather than indeterminate: a native build is the slow part of an Android build
             // on a phone, and a bar that moves is the difference between waiting and wondering.
-            ctx.progress.report(done.toDouble() / (stale.size + 1), "Compiled ${source.fileName}")
-            report(ctx, compiled.output, source, reported)
+            ctx.progress.report(done.toDouble() / (stale.size + 1), "Compiled ${u.source.fileName}")
+            report(ctx, compiled.output, u.source, reported)
             if (!compiled.ok) {
                 // A failed compile can leave a partial object behind; without its dependency file the next
                 // build treats it as stale either way, but there is no reason to keep it.
-                val obj = objDir.resolve("$key.o")
+                val obj = objDir.resolve("${u.key}.o")
                 runCatching { Files.deleteIfExists(obj); Files.deleteIfExists(depFileFor(obj)) }
-                ctx.logger()("ndk: failed to compile ${source.fileName}")
-                if (failed == null) failed = source
+                ctx.logger()("ndk: failed to compile ${u.source.fileName}")
+                if (failed == null) failed = u.source
             }
             failed == null
         }
-        failed?.let { return TaskResult.Failed("ndk: ${it.fileName} did not compile") }
-        units.forEach { (_, key) -> objects.add(objDir.resolve("$key.o")) }
+        failed?.let { return Compiled(emptyList(), true, TaskResult.Failed("ndk: ${it.fileName} did not compile")) }
+        val objects = units.map { objDir.resolve("${it.key}.o") }
         removeOrphanObjects(objDir, objects.toSet())
+        return Compiled(objects, stale.isNotEmpty())
+    }
 
-        val out = outputFor(abi)
-        // Linking through the C++ driver is what brings the runtime in, so it follows the sources, not a flag.
-        val cpp = units.any { (source, _) -> source.extension.lowercase() != "c" }
+    /**
+     * Link [compiled] into [out], unless it is up to date; null on success. [inputs] follow the objects on the link
+     * line, and [watched] are the files besides the objects that a change to has to link again.
+     */
+    private fun link(
+        ctx: TaskContext,
+        toolchain: NdkToolchain,
+        version: String,
+        target: NdkAbi,
+        objDir: Path,
+        compiled: Compiled,
+        reported: MutableSet<ClangDiagnostics.Located>,
+        out: Path,
+        program: Boolean,
+        cpp: Boolean,
+        stl: String,
+        flags: List<String>,
+        inputs: List<String>,
+        libraries: List<String>,
+        watched: List<Path>,
+    ): TaskResult? {
+        val abi = target.abiName
+        val objects = compiled.objects
         val linkStamp = buildString {
             appendLine(version)
             objects.forEach { appendLine(it.toString()) }
-            appendLine(facet.linkLibraries.joinToString(" "))
-            appendLine("cpp=$cpp stl=${facet.stl} minSdk=${facet.minSdk}")
+            (flags + inputs + libraries).forEach { appendLine(it) }
+            watched.forEach { appendLine(fingerprint(it)) }
+            appendLine("cpp=$cpp stl=$stl minSdk=${facet.minSdk}")
         }
         // Separate stamps: linking the program must not make the library look up to date, or the reverse.
         val linkStampFile = objDir.resolve(if (executable) "link-exe.stamp" else "link.stamp")
-        if (!NativeIncremental.needsLink(stale.isNotEmpty(), out, objects, linkStamp, readStamp(linkStampFile))) {
+        if (!NativeIncremental.needsLink(compiled.changed, out, objects, linkStamp, readStamp(linkStampFile))) {
             ctx.logger()("ndk: ${out.fileName} for $abi is up to date")
             return null
         }
 
-        ctx.progress.report(stale.size.toDouble() / (stale.size + 1), "Linking ${out.fileName}")
+        ctx.progress.report(0.95, "Linking ${out.fileName}")
         var link: NdkToolchain.ToolResult? = null
         ToolPool.run(
             listOf(out), workers = 1, ctx::checkCanceled,
             work = { _, cancellation ->
-                if (executable) toolchain.linkExecutable(objects, out, facet.linkLibraries, cpp, facet.stl, target, facet.minSdk, cancellation)
-                else toolchain.linkShared(objects, out, facet.linkLibraries, cpp, facet.stl, target, facet.minSdk, cancellation)
+                if (program) toolchain.linkExecutable(objects, out, libraries, cpp, stl, target, facet.minSdk, flags, inputs, moduleDir, cancellation)
+                else toolchain.linkShared(objects, out, libraries, cpp, stl, target, facet.minSdk, flags, inputs, moduleDir, cancellation)
             },
         ) { _, result -> link = result; true }
         val linked = link ?: return TaskResult.Failed("ndk: ${out.fileName} did not link")
@@ -373,7 +596,7 @@ internal class NdkCompileTask(
             runCatching { Files.deleteIfExists(linkStampFile) }
             return TaskResult.Failed("ndk: ${out.fileName} did not link")
         }
-        packageCxxRuntime(ctx, toolchain, cpp, out, target)?.let { return it }
+        packageCxxRuntime(ctx, toolchain, cpp, stl, out, target)?.let { return it }
         writeStamp(linkStampFile, linkStamp)
 
         ctx.logger()("ndk: wrote ${out.fileName} (${runCatching { Files.size(out) }.getOrDefault(0L)} bytes) for $abi")
@@ -385,16 +608,32 @@ internal class NdkCompileTask(
      * nothing else packages it. With any other runtime, a copy this task left there earlier is removed, but
      * only from the build directory: in `src/main/jniLibs` the file may be the user's own.
      */
-    private fun packageCxxRuntime(ctx: TaskContext, toolchain: NdkToolchain, cpp: Boolean, out: Path, abi: NdkAbi): TaskResult? {
+    private fun packageCxxRuntime(ctx: TaskContext, toolchain: NdkToolchain, cpp: Boolean, stl: String, out: Path, abi: NdkAbi): TaskResult? {
         val target = out.resolveSibling(CXX_SHARED)
-        if (cpp && facet.stl == "c++_shared") {
+        if (cpp && stl == "c++_shared") {
             val runtime = toolchain.sharedCxxRuntime(abi)
                 ?: return TaskResult.Failed("ndk: stl = c++_shared, but the toolchain has no $CXX_SHARED for ${abi.abiName}")
-            runCatching { Files.copy(runtime, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
+            runCatching { Files.copy(runtime, target, StandardCopyOption.REPLACE_EXISTING) }
                 .onFailure { return TaskResult.Failed("ndk: could not package $CXX_SHARED: ${it.message}", it) }
             ctx.logger()("ndk: packaged $CXX_SHARED")
-        } else if (!writesToSources) {
+        } else if (!writesToSources && stl != "c++_shared") {
             runCatching { Files.deleteIfExists(target) }
+        }
+        return null
+    }
+
+    /** Put the shared libraries among [libraries] beside the module's own, for the APK or for Run to find. */
+    private fun packagePrebuilt(ctx: TaskContext, libraries: List<Path>, abi: String): TaskResult? {
+        for (library in libraries) {
+            val copy = packagedCopy(library, abi) ?: continue
+            if (copy == library) continue
+            if (Files.isRegularFile(copy) && Files.size(copy) == Files.size(library) &&
+                NativeIncremental.modified(copy) == NativeIncremental.modified(library)
+            ) continue
+            runCatching {
+                Files.copy(library, copy, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.COPY_ATTRIBUTES)
+            }.onFailure { return TaskResult.Failed("ndk: could not package ${library.fileName}: ${it.message}", it) }
+            ctx.logger()("ndk: packaged ${library.fileName}")
         }
         return null
     }
@@ -423,12 +662,6 @@ internal class NdkCompileTask(
 
     private fun writeStamp(file: Path, text: String) {
         runCatching { Files.write(file, text.toByteArray()) }.onFailure { log.warn("could not write $file", it) }
-    }
-
-    private fun deleteTree(dir: Path) {
-        if (!Files.exists(dir)) return
-        Files.walk(dir).use { walk -> walk.sorted(Comparator.reverseOrder()).collect(Collectors.toList()) }
-            .forEach { runCatching { Files.deleteIfExists(it) } }
     }
 
     /**
@@ -484,5 +717,6 @@ internal class NdkCompileTask(
         val SOURCE_EXTENSIONS = setOf("c", "cc", "cpp", "cxx", "c++")
         val HEADER_EXTENSIONS = setOf("h", "hh", "hpp", "hxx", "inl")
         const val CXX_SHARED = "libc++_shared.so"
+        const val PLAN_LIFE_NS = 10_000_000_000L
     }
 }

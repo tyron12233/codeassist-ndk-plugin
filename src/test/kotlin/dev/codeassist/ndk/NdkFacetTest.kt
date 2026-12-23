@@ -26,7 +26,12 @@ class NdkFacetTest {
             optimization = "-Oz",
             compilerFlags = listOf("-fno-exceptions", "-DNDEBUG"),
             linkLibraries = listOf("log", "android"),
+            includeDirs = listOf("libs/include"),
+            linkerFlags = listOf("-Wl,-z,defs"),
+            prebuiltLibraries = listOf("libs/{abi}/libpng.so"),
             nativeActivity = true,
+            cmake = "src/main/cpp/CMakeLists.txt",
+            cmakeArguments = listOf("-DWITH_X=ON"),
         )
         assertEquals(facet, NdkFacetCodec.decode(NdkFacetCodec.encode(facet)))
     }
@@ -85,6 +90,11 @@ class NdkFacetTest {
         assertEquals(21, NdkFacetCodec.decode(mapOf("minSdk" to 21L)).minSdk)
     }
 
+    @Test
+    fun `linker flags written as one string are split at spaces and not at their commas`() {
+        assertEquals(listOf("-Wl,-z,defs", "-s"), NdkFacetCodec.decode(mapOf("linkerFlags" to "-Wl,-z,defs  -s")).linkerFlags)
+    }
+
     /** A project that will not open is a worse answer than one that builds with a default. */
     @Test
     fun `a value of the wrong shape falls back rather than throwing`() {
@@ -117,6 +127,7 @@ class NdkFacetTest {
         val expected = setOf(
             "sourceDirs", "libraryName", "abis", "minSdk",
             "cppStandard", "cStandard", "stl", "optimization", "compilerFlags", "linkLibraries", "nativeActivity",
+            "includeDirs", "linkerFlags", "prebuiltLibraries", "cmake", "cmakeArguments",
         )
         assertEquals(expected, encoded.keys, "a key written but not read (or vice versa) loses a setting on save")
     }

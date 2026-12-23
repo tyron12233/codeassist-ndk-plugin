@@ -1,6 +1,8 @@
 package dev.codeassist.ndk.jni
 
+import dev.codeassist.ndk.CMakeModules
 import dev.codeassist.ndk.NdkFacet
+import dev.codeassist.ndk.NdkState
 import dev.ide.model.ContentRole
 import dev.ide.model.DependencyScope
 import dev.ide.model.Module
@@ -78,6 +80,9 @@ object JniIndex {
             .map { moduleDir.resolve(it).normalize() }
             .distinct()
             .flatMap { files(it, CPP_EXTENSIONS) }
+            // What a CMake script compiles, wherever it is.
+            .plus(facet?.takeIf { it.cmake.isNotEmpty() }?.let { f -> NdkState.toolchain?.let { CMakeModules.lastKnown(moduleDir, f, it) } }
+                ?.outputs.orEmpty().flatMap { o -> o.units.map { it.source } })
             .distinct()
 
         val natives = jvmFiles.flatMap { path ->

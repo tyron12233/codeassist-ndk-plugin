@@ -28,7 +28,7 @@ class NdkCompletionContributor(
 
     override val id = "ndk.clang"
 
-    private var cachedKey: List<Any>? = null
+    private var cachedKey: List<Any?>? = null
     private var cached: List<ClangCompletion> = emptyList()
 
     override suspend fun fillCompletionVariants(params: CompletionParams, result: CompletionResultSet) {
@@ -55,7 +55,7 @@ class NdkCompletionContributor(
         // The same flags the editor's diagnostics use, so the popup and the squiggles see one file: the
         // module's own facet, or on a host that does not hand completion its module, the one diagnostics
         // last recorded for the file's module (see [NdkFlags.remember]). An unseen module gets the defaults.
-        val facet = facetOf(params) ?: NdkFlags.facetFor(path) ?: NdkFacet()
+        val module = moduleOf(params) ?: NdkFlags.moduleFor(path)
 
         // Keyed on the buffer and the position, NOT the prefix: clang is asked at the start of the word being
         // typed, so every keystroke within one word is the same query and must not re-run the compiler. That
@@ -63,18 +63,18 @@ class NdkCompletionContributor(
         // the key on every keystroke and re-ran clang for each one. The facet is part of it, since a
         // different standard offers different members.
         val wordStart = params.replacementRange.start
-        val key = listOf(params.document.file.path, keyText(text, params), wordStart, facet.hashCode())
+        val cpp = NdkPlugin.CPP_SUFFIXES.any { path.fileName.toString().endsWith(it) }
+        val key = listOf(params.document.file.path, keyText(text, params), wordStart, CMakeModules.stamp(module?.dir, module?.facet))
         synchronized(this) { if (cachedKey == key) return cached }
 
         val (line, column) = LineOffsets(text).lineColOf(wordStart)
-        val cpp = NdkPlugin.CPP_SUFFIXES.any { path.fileName.toString().endsWith(it) }
 
         // Killed with the request: a popup superseded by the next keystroke must not keep its clang running.
         val result = killableTool { cancellation ->
             when (toolchain.prepare()) {
                 is NdkToolchain.Status.Unavailable -> null
                 is NdkToolchain.Status.Ready ->
-                    toolchain.complete(path, text, line, column, wordStart, cpp, NdkFlags.editor(facet, toolchain, cpp), cancellation)
+                    toolchain.complete(path, text, line, column, wordStart, cpp, NdkFlags.editor(path, module?.dir, module?.facet ?: NdkFacet(), toolchain, cpp), cancellation)
             }
         } ?: return null
 
@@ -105,9 +105,9 @@ class NdkCompletionContributor(
      * The facet of the module the host says the file belongs to. Null when it belongs to none, carries no
      * facet, or the host predates SPI 3.1.0 and [CompletionParams.module] does not link.
      */
-    private fun facetOf(params: CompletionParams): NdkFacet? =
+    private fun moduleOf(params: CompletionParams): NdkFlags.Configured? =
         try {
-            params.module?.facets?.get(NdkFacet.KEY)
+            params.module?.let { m -> m.facets.get(NdkFacet.KEY)?.let { NdkFlags.Configured(Paths.get(m.dir.path), it) } }
         } catch (e: LinkageError) {
             null
         }

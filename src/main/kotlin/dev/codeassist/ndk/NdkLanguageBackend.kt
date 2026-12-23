@@ -88,8 +88,8 @@ internal class NdkSourceAnalyzer(
             val cpp = NdkPlugin.CPP_SUFFIXES.any { path.fileName.toString().endsWith(it) }
             // The same flags as the error check, so both requests hit one translation unit in the daemon (a
             // different set would be a second parse of its own).
-            val facet = NdkFlags.facetFor(path) ?: NdkFacet()
-            val result = tc.semanticTokens(path, text, cpp, NdkFlags.editor(facet, tc, cpp)) ?: return emptyList()
+            val module = NdkFlags.moduleFor(path)
+            val result = tc.semanticTokens(path, text, cpp, NdkFlags.editor(path, module?.dir, module?.facet ?: NdkFacet(), tc, cpp)) ?: return emptyList()
             return runCatching { ClangSemanticTokens.parse(result.output, text) }
                 .onFailure { log.warn("could not read clang's semantic tokens", it) }
                 .getOrDefault(emptyList())
