@@ -71,29 +71,58 @@ class ClangDiagnosticsTest {
         assertTrue(ClangDiagnostics.parse(out, source).isEmpty())
     }
 
-    /**
-     * A real error, but not this file's to report: its position means nothing here, and underlining that
-     * offset in the user's buffer would point at unrelated code.
-     */
+    /** It stops this file from building, so it is shown here, on the include that brought it in. */
     @Test
-    fun `a diagnostic from an included header is dropped`() {
-        val out = "/ndk/sysroot/usr/include/stdio.h:42:1: error: something in a header"
-        assertTrue(ClangDiagnostics.parse(out, source).isEmpty())
+    fun `an error in an included header is shown on its include`() {
+        val text = "// top\n#include <vector>\n  #include \"sub/values.h\"\nint x;\n"
+        // The resident daemon names the header only; the command line prints the include it came through.
+        for (out in listOf(
+            "/m/sub/values.h:7:1: error: unknown type name 'foo'",
+            "In file included from <stdin>:3:\n/m/sub/values.h:7:1: error: unknown type name 'foo'",
+        )) {
+            val d = ClangDiagnostics.parse(out, text).single()
+            assertEquals(Severity.ERROR, d.severity)
+            assertEquals("values.h:7: unknown type name 'foo'", d.message)
+            assertEquals("#include \"sub/values.h\"", text.substring(d.range.start, d.range.end))
+        }
     }
 
     @Test
-    fun `a note under a dropped header diagnostic does not attach to an earlier one`() {
-        val out = """
-            <stdin>:4:12: error: use of undeclared identifier 'qux'
-            /usr/include/stdio.h:42:1: error: in a header
-            /usr/include/stdio.h:43:1: note: declared here
-        """.trimIndent()
+    fun `an error in a header reached through another is shown on the outer include`() {
+        val text = "#include <vector>\n#include \"outer.h\"\n"
+        val out = "In file included from <stdin>:2:\nIn file included from /m/outer.h:1:\n/m/inner.h:4:2: error: broken"
+        val d = ClangDiagnostics.parse(out, text).single()
+        assertEquals("#include \"outer.h\"", text.substring(d.range.start, d.range.end))
+        assertTrue(d.message.startsWith("inner.h:4:"), d.message)
+    }
 
-        // The note folds into whatever diagnostic precedes it, which after the header error is dropped is
-        // the buffer's own. That is the honest limit of a line-by-line read of this format, and it is worth
-        // stating: the note is context, never a position of its own.
-        val d = ClangDiagnostics.parse(out, source).single()
-        assertTrue(d.message.startsWith("use of undeclared identifier"))
+    @Test
+    fun `a header is reported once and its warnings not at all`() {
+        val out = """
+            /m/a.h:1:1: warning: unused
+            /m/a.h:1:1: note: about the warning
+            /m/a.h:2:1: error: first
+            /m/a.h:3:1: error: second
+            /m/a.h:3:1: note: about the second
+        """.trimIndent()
+        assertEquals("a.h:2: first", ClangDiagnostics.parse(out, source).single().message)
+    }
+
+    @Test
+    fun `a build reports each problem in its own file`() {
+        val out = """
+            In file included from /m/a.cpp:1:
+            /m/a.h:2:3: error: first
+            /m/b.h:9:1: note: declared here
+            /m/a.cpp:4:5: warning: second [-Wextra]
+        """.trimIndent()
+        assertEquals(
+            listOf(
+                ClangDiagnostics.Located("/m/a.h", 2, 3, Severity.ERROR, "first\ndeclared here"),
+                ClangDiagnostics.Located("/m/a.cpp", 4, 5, Severity.WARNING, "second"),
+            ),
+            ClangDiagnostics.parseLocated(out),
+        )
     }
 
     @Test

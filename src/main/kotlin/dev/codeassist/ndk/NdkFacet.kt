@@ -32,7 +32,10 @@ data class NdkFacet(
      */
     val abis: List<String> = listOf("arm64-v8a"),
 
-    /** The Android API level to compile against; the default matches the IDE's own floor. */
+    /**
+     * The oldest Android API level the library has to run on: calling a function newer than it is an error. The
+     * toolchain's own level (26) is the newest that can be targeted, and a higher value builds for that one.
+     */
     val minSdk: Int = 26,
 
     val cppStandard: String = "c++17",

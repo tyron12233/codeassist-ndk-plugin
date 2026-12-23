@@ -2,14 +2,15 @@ package dev.codeassist.ndk
 
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.Paths
 
 /**
- * Reads the dependency file clang writes beside an object under `-MD -MF <file>`.
+ * Reads the dependency file clang writes beside an object under `-MMD -MF <file>`.
  *
  * The format is a Makefile rule: `out.o: in.cpp a.h \` with a backslash continuing the line, and a space
  * inside a path written as `\ `. The first entry after the colon is the source itself; the rest are every
- * header the translation unit opened, the toolchain's own included, which is what makes an edit to any of
- * them visible to the next build.
+ * header the translation unit opened outside the toolchain, which is what makes an edit to any of them
+ * visible to the next build. The toolchain's own only change with the toolchain, which the build's stamp covers.
  */
 internal object DepFile {
 
@@ -102,7 +103,10 @@ internal object NativeIncremental {
         val out = sortedSetOf<String>()
         Files.walk(objDir).use { walk ->
             walk.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(".d") }.forEach { file ->
-                readText(file)?.let { text -> DepFile.parse(text).forEach { out.add(it) } }
+                val deps = readText(file)?.let(DepFile::parse).orEmpty()
+                // The first is the source; a header found through a relative `-I` is named from its directory.
+                val base = deps.firstOrNull()?.let { Paths.get(it).parent }
+                deps.forEach { out.add(base?.resolve(it)?.normalize()?.toString() ?: it) }
             }
         }
         return out

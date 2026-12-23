@@ -129,4 +129,10 @@ class NativeIncrementalTest {
             NativeIncremental.recordedDependencies(dir.resolve("obj")),
         )
     }
+
+    @Test
+    fun aRelativeDependencyIsReadFromTheSourcesDirectory() {
+        file("obj/arm64-v8a/a.cpp.o.d", 1, "a.o: /m/src/a.cpp ../include/x.h\n")
+        assertEquals(setOf("/m/src/a.cpp", "/m/include/x.h"), NativeIncremental.recordedDependencies(dir.resolve("obj")))
+    }
 }

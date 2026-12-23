@@ -178,6 +178,8 @@ dependencies {
     testImplementation("com.github.tyron12233.CodeAssist:analysis-api")
     testImplementation("com.github.tyron12233.CodeAssist:build-api")
     testImplementation("com.github.tyron12233.CodeAssist:project-model-api")
+    // NdkCompileTaskTest gives the toolchain a registration of its own.
+    testImplementation("com.github.tyron12233.CodeAssist:plugin-api")
 }
 
 // As CodeAssist compiles its own Kotlin: against the JDK 17 API, which is what ART offers a plugin.

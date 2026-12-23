@@ -34,7 +34,17 @@ enum class NdkAbi(
     /** What goes after `--target=`: the architecture with the API level the sysroot's stubs were taken at. */
     val target: String get() = "$clangArch${NdkToolchain.API_LEVEL}"
 
+    /**
+     * The target for code that has to run from Android [minSdk] up. An older level than the sysroot's makes the
+     * headers refuse what those devices lack; a newer one is not possible, since the sysroot's link libraries
+     * do not have the functions such a level would let the code call.
+     */
+    fun targetFor(minSdk: Int): String = clangArch + minSdk.coerceIn(OLDEST_API, NdkToolchain.API_LEVEL)
+
     companion object {
+        /** The oldest level the NDK (r27) still builds for. */
+        const val OLDEST_API = 21
+
         /** The ABI a device's primary [android.os.Build.SUPPORTED_ABIS] entry names, or null when unknown. */
         fun byName(name: String): NdkAbi? = values().firstOrNull { it.abiName == name }
 

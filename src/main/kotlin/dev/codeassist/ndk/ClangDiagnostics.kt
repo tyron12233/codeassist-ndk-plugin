@@ -29,6 +29,12 @@ object ClangDiagnostics {
             """(?<severity>fatal error|error|warning|note|remark):\s*(?<message>.*)$"""
     )
 
+    /** `In file included from a.cpp:3:`, printed above the first diagnostic of a header. */
+    private val INCLUDED_FROM = Regex("""^In file included from (.*):(\d+):$""")
+
+    /** The name in an `#include` line. */
+    private val INCLUDE = Regex("""^\s*#\s*include\s*[<"]([^>"]+)[>"]""")
+
     /** A trailing `[-Wunused-variable]`, which is the closest clang gives to a diagnostic code. */
     private val CHECK = Regex("""\s*\[(-[^\]]+)\]\s*$""")
 
@@ -45,16 +51,24 @@ object ClangDiagnostics {
     /**
      * Parse [output] into diagnostics against [text].
      *
-     * Only diagnostics clang attributed to the buffer itself are kept. One in an `#include`d header is real,
-     * but it belongs to that file, and reporting it at a meaningless offset in this one is worse than not
-     * reporting it: [bufferName] is the name clang used for the buffer, and everything else is dropped.
+     * [bufferName] is the name clang used for the buffer. A warning in an `#include`d header is that file's to
+     * report, and is dropped. An ERROR there stops this file from building, so the first of each header is
+     * shown on the line that includes it, naming the header and the line in it.
      */
     fun parse(output: String, text: CharSequence, bufferName: String = "<stdin>"): List<Diagnostic> {
         if (output.isBlank()) return emptyList()
         val lines = LineOffsets(text)
         val result = ArrayList<Diagnostic>()
+        val brokenHeaders = HashSet<String>()
+        // The line of the buffer whose `#include` led to the header being reported on, when clang says it.
+        var includedAt: Int? = null
+        // Whether the diagnostic above was dropped, and its notes with it.
+        var dropped = false
 
         for (raw in output.lineSequence()) {
+            INCLUDED_FROM.matchEntire(raw.trim())?.let { from ->
+                if (from.groupValues[1] == bufferName) includedAt = from.groupValues[2].toIntOrNull()
+            }
             val match = LINE.matchEntire(raw.trim()) ?: continue
             val severityText = match.groups["severity"]!!.value
             val message = match.groups["message"]!!.value.trim()
@@ -64,11 +78,27 @@ object ClangDiagnostics {
             // Folded into that one rather than surfaced separately: alone it underlines a position with no
             // problem at it, and the explanation is the useful half of the pair.
             if (severityText == "note") {
+                if (dropped) continue
                 val previous = result.removeLastOrNull() ?: continue
                 result.add(previous.copy(message = "${previous.message}\n$message"))
                 continue
             }
-            if (!fromBuffer) continue
+            dropped = false
+            if (!fromBuffer) {
+                val header = match.groups["file"]!!.value
+                if (!severityText.endsWith("error") || !brokenHeaders.add(header)) { dropped = true; continue }
+                result.add(
+                    Diagnostic(
+                        range = lines.lineAt(includedAt ?: includeLineOf(header, text)),
+                        severity = Severity.ERROR,
+                        message = "${header.substringAfterLast('/')}:${match.groups["line"]!!.value}: ${CHECK.replace(message, "")}",
+                        source = DiagnosticSource.Compiler,
+                        code = CHECK.find(message)?.groupValues?.get(1),
+                    )
+                )
+                continue
+            }
+            includedAt = null
 
             val severity = when (severityText) {
                 "fatal error", "error" -> Severity.ERROR
@@ -90,6 +120,50 @@ object ClangDiagnostics {
                     source = DiagnosticSource.Compiler,
                     // The warning flag, when clang named one, so a fix or a suppression can key on it.
                     code = CHECK.find(message)?.groupValues?.get(1),
+                )
+            )
+        }
+        return result
+    }
+
+    /**
+     * The 1-based line of [text] that includes [header], for the resident daemon, whose output does not say.
+     * One reached through another header has no line of its own here: it gets the first include.
+     */
+    private fun includeLineOf(header: String, text: CharSequence): Int {
+        var first: Int? = null
+        text.lineSequence().forEachIndexed { i, line ->
+            val name = INCLUDE.find(line)?.groupValues?.get(1) ?: return@forEachIndexed
+            if (header == name || header.endsWith("/" + name.removePrefix("./").replace("../", ""))) return i + 1
+            if (first == null) first = i + 1
+        }
+        return first ?: 1
+    }
+
+    /** One diagnostic at the place clang named, whichever file that is; [line] and [column] are 1-based. */
+    data class Located(val path: String, val line: Int, val column: Int, val severity: Severity, val message: String)
+
+    /** Parse the [output] of a build, where every position is reported in the file it is in. */
+    fun parseLocated(output: String): List<Located> {
+        val result = ArrayList<Located>()
+        for (raw in output.lineSequence()) {
+            val match = LINE.matchEntire(raw.trim()) ?: continue
+            val message = CHECK.replace(match.groups["message"]!!.value.trim(), "")
+            val severity = when (match.groups["severity"]!!.value) {
+                "fatal error", "error" -> Severity.ERROR
+                "warning" -> Severity.WARNING
+                "note" -> {
+                    result.removeLastOrNull()?.let { result.add(it.copy(message = it.message + "\n" + message)) }
+                    continue
+                }
+                else -> Severity.INFO
+            }
+            result.add(
+                Located(
+                    match.groups["file"]!!.value,
+                    match.groups["line"]!!.value.toIntOrNull() ?: continue,
+                    match.groups["col"]!!.value.toIntOrNull() ?: continue,
+                    severity, message,
                 )
             )
         }
@@ -143,6 +217,14 @@ class LineOffsets(private val text: CharSequence) {
         val lineStart = starts[index]
         val lineEnd = if (index + 1 < starts.size) starts[index + 1] - 1 else text.length
         return (lineStart + (column - 1).coerceAtLeast(0)).coerceIn(lineStart, lineEnd)
+    }
+
+    /** The text of the 1-based [line], without its indentation; one character when it is blank. */
+    fun lineAt(line: Int): TextRange {
+        var start = offsetOf(line, 1)
+        val end = offsetOf(line, text.length + 1)
+        while (start < end && text[start].isWhitespace()) start++
+        return if (end > start) TextRange(start, end) else TextRange(start, (start + 1).coerceAtMost(text.length))
     }
 
     /**

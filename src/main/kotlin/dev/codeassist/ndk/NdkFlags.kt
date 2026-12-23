@@ -14,7 +14,9 @@ import java.nio.file.Path
 internal object NdkFlags {
 
     /** What the editor asks clang with: everything that changes what PARSES, and nothing about codegen. */
-    fun editor(facet: NdkFacet, toolchain: NdkToolchain, cpp: Boolean): List<String> = buildList {
+    fun editor(facet: NdkFacet, toolchain: NdkToolchain, cpp: Boolean, abi: NdkAbi = toolchain.hostAbi): List<String> = buildList {
+        // After the toolchain's own --target, so this one, with the module's API level, is the one clang uses.
+        add("--target=" + abi.targetFor(facet.minSdk))
         add("-std=" + if (cpp) facet.cppStandard else facet.cStandard)
         // The glue is a header the module includes and a source it compiles, both from the packaged
         // directory: without this the editor cannot see the header the build compiles against.
@@ -24,8 +26,8 @@ internal object NdkFlags {
     }
 
     /** What the build adds on top: position independence and the optimization level. */
-    fun build(facet: NdkFacet, toolchain: NdkToolchain, cpp: Boolean): List<String> =
-        listOf("-fPIC", facet.optimization) + editor(facet, toolchain, cpp)
+    fun build(facet: NdkFacet, toolchain: NdkToolchain, cpp: Boolean, abi: NdkAbi): List<String> =
+        listOf("-fPIC", facet.optimization) + editor(facet, toolchain, cpp, abi)
 
     // -----------------------------------------------------------------------------------------------
     // Reaching the facet from a place the host does not hand a Module

@@ -200,8 +200,11 @@ class NdkToolchain(
      * Compile [source] to [output]. [cpp] selects the C++ driver, which is `--driver-mode=g++` rather than a
      * `clang++` of its own, because an APK carries no symlink to make one.
      *
-     * With a [depFile], clang also writes every header the source opened into it (`-MD -MF`), as a by-product
-     * of the same compile, which is what lets the next build skip this source until one of them changes.
+     * With a [depFile], clang also writes every header the source opened into it, the toolchain's own aside
+     * (`-MMD -MF`), as a by-product of the same compile, which is what lets the next build skip this source
+     * until one of them changes.
+     *
+     * Runs in the source's directory, as the editor's checks do, so a relative `-I` means the same in both.
      */
     fun compile(
         source: Path,
@@ -210,6 +213,7 @@ class NdkToolchain(
         extraFlags: List<String> = emptyList(),
         depFile: Path? = null,
         abi: NdkAbi = hostAbi,
+        cancellation: ToolCancellation? = null,
     ): ToolResult {
         val driver = driver ?: return ToolResult(false, "no compiler for this device's ABI")
         Files.createDirectories(output.parent)
@@ -219,10 +223,12 @@ class NdkToolchain(
                 if (cpp) add("--driver-mode=g++")
                 addAll(commonFlags(abi))
                 addAll(extraFlags)
-                if (depFile != null) { add("-MD"); add("-MF"); add(depFile.toString()) }
+                if (depFile != null) { add("-MMD"); add("-MF"); add(depFile.toString()) }
                 add("-c"); add(source.toString())
                 add("-o"); add(output.toString())
-            }
+            },
+            workingDir = source.parent,
+            cancellation = cancellation,
         )
     }
 
@@ -488,7 +494,9 @@ class NdkToolchain(
         cpp: Boolean = false,
         stl: String = "c++_static",
         abi: NdkAbi = hostAbi,
-    ): ToolResult = link(objects, output, libs, cpp, stl, shared = true, abi)
+        minSdk: Int = API_LEVEL,
+        cancellation: ToolCancellation? = null,
+    ): ToolResult = link(objects, output, libs, cpp, stl, shared = true, abi, minSdk, cancellation)
 
     /**
      * Link [objects] into a program at [output], for Run.
@@ -505,7 +513,9 @@ class NdkToolchain(
         cpp: Boolean = false,
         stl: String = "c++_static",
         abi: NdkAbi = hostAbi,
-    ): ToolResult = link(objects, output, libs, cpp, stl, shared = false, abi)
+        minSdk: Int = API_LEVEL,
+        cancellation: ToolCancellation? = null,
+    ): ToolResult = link(objects, output, libs, cpp, stl, shared = false, abi, minSdk, cancellation)
 
     private fun link(
         objects: List<Path>,
@@ -515,6 +525,8 @@ class NdkToolchain(
         stl: String,
         shared: Boolean,
         abi: NdkAbi,
+        minSdk: Int,
+        cancellation: ToolCancellation?,
     ): ToolResult {
         val driver = driver ?: return ToolResult(false, "no compiler for this device's ABI")
         val linker = linker ?: return ToolResult(false, "no linker for this device's ABI")
@@ -536,12 +548,16 @@ class NdkToolchain(
                 // outright for apps targeting API 35+. The NDK's own toolchain passes this by default and
                 // ours has no default to inherit, so a library built here would ship misaligned forever.
                 addAll(PAGE_SIZE_FLAGS)
+                // Linked at the sysroot's level whatever the module's, since its libraries exist at that one only.
+                // The driver then drops the older symbol table, which is the only one Android 5 can read.
+                if (minSdk < GNU_HASH_API) add("-Wl,--hash-style=both")
                 // --ld-path, not -fuse-ld=lld: there is no `ld.lld` on any PATH here, only the file we ship.
                 add("--ld-path=$linker")
                 objects.forEach { add(it.toString()) }
                 libs.forEach { add("-l$it") }
                 add("-o"); add(output.toString())
-            }
+            },
+            cancellation = cancellation,
         )
     }
 
@@ -675,6 +691,9 @@ class NdkToolchain(
 
         /** arm64's target, kept for callers that predate [NdkAbi]. New code asks the ABI for its [NdkAbi.target]. */
         const val TARGET_TRIPLE = "aarch64-linux-android$API_LEVEL"
+
+        /** The first level whose loader reads a library's GNU symbol table. */
+        private const val GNU_HASH_API = 23
 
         /** Bump when the packaged asset layout changes, so an older unpacked tree is replaced rather than reused. */
         const val LAYOUT_VERSION = "1"

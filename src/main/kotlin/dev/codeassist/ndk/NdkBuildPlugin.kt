@@ -5,6 +5,7 @@ import dev.ide.build.BuildDiagnostic
 import dev.ide.build.BuildGoal
 import dev.ide.build.BuildPlugin
 import dev.ide.build.BuildSeverity
+import dev.ide.build.DiagnosticKind
 import dev.ide.build.DiagnosticLocation
 import dev.ide.build.Lifecycle
 import dev.ide.build.Task
@@ -15,6 +16,7 @@ import dev.ide.build.TaskName
 import dev.ide.build.TaskOutputs
 import dev.ide.build.TaskOutputsImpl
 import dev.ide.build.TaskResult
+import dev.ide.lang.dom.Severity
 import dev.ide.model.Module
 import dev.ide.platform.log.Logger
 import java.nio.file.Files
@@ -178,16 +180,17 @@ internal class NdkCompileTask(
 
     override suspend fun execute(ctx: TaskContext): TaskResult {
         ctx.checkCanceled()
-        val toolchain = toolchain() ?: return skip(ctx, "the NDK plugin has no toolchain on this device")
         val sources = sources()
         if (sources.isEmpty()) {
             // Not a failure: a module can carry the facet before anyone has written any C++ into it.
             ctx.logger()("ndk: no C or C++ sources under ${facet.sourceDirs.joinToString()} — nothing to build")
+            removeStaleLibraries(ctx, emptyList())
             return TaskResult.Success
         }
 
+        val toolchain = toolchain() ?: return cannotBuild(ctx, "the NDK plugin has no toolchain on this device")
         val version = when (val status = toolchain.prepare()) {
-            is NdkToolchain.Status.Unavailable -> return skip(ctx, status.reason)
+            is NdkToolchain.Status.Unavailable -> return cannotBuild(ctx, status.reason)
             is NdkToolchain.Status.Ready -> status.version.also { ctx.logger()("ndk: $it") }
         }
 
@@ -207,7 +210,11 @@ internal class NdkCompileTask(
                 )
             }
         }
-        if (buildable.isEmpty()) return skip(ctx, "no ABI this toolchain can target")
+        if (buildable.isEmpty()) return cannotBuild(ctx, "no ABI this toolchain can target")
+        if (facet.minSdk > NdkToolchain.API_LEVEL) {
+            ctx.logger()("ndk: building for API ${NdkToolchain.API_LEVEL}, the newest this toolchain has libraries for (minSdk is ${facet.minSdk}); functions added later are not available")
+        }
+        removeStaleLibraries(ctx, buildable)
 
         for (abi in buildable) {
             ctx.checkCanceled()
@@ -239,6 +246,25 @@ internal class NdkCompileTask(
         }.onFailure { log.warn("could not remove the stale $stale", it) }
     }
 
+    /**
+     * Delete the libraries an earlier configuration of the module left in the build directory: those of an ABI no
+     * longer in [current], and those under an older [NdkFacet.libraryName]. Everything there is packaged, so a
+     * library this build does not make would ship beside the one it does.
+     */
+    private fun removeStaleLibraries(ctx: TaskContext, current: List<NdkAbi>) {
+        // On an old host the output goes to `src/main/jniLibs`, where a library may be the user's own.
+        if (executable || writesToSources || !Files.isDirectory(libDir)) return
+        val keep = current.flatMapTo(HashSet()) { listOf(outputFor(it.abiName), libDir.resolve(it.abiName).resolve(CXX_SHARED)) }
+        val stale = Files.walk(libDir).use { walk -> walk.filter { Files.isRegularFile(it) && it !in keep }.collect(Collectors.toList()) }
+        for (file in stale) {
+            runCatching { Files.delete(file) }
+                .onSuccess { ctx.logger()("ndk: removed ${libDir.relativize(file)}, which this module no longer builds") }
+                .onFailure { log.warn("could not remove the stale $file", it) }
+        }
+    }
+
+    private val writesToSources: Boolean get() = libDir.normalize() == moduleDir.resolve("src/main/jniLibs").normalize()
+
     /** Compile what changed and link one ABI; null on success, a failure result otherwise. */
     private fun buildAbi(
         ctx: TaskContext,
@@ -259,12 +285,17 @@ internal class NdkCompileTask(
         // compiler's version is part of it: an updated plugin brings an updated clang.
         val compileStamp = buildString {
             appendLine(version)
-            appendLine(NdkFlags.build(facet, toolchain, cpp = true).joinToString(" "))
-            appendLine(NdkFlags.build(facet, toolchain, cpp = false).joinToString(" "))
+            appendLine(NdkFlags.build(facet, toolchain, cpp = true, target).joinToString(" "))
+            appendLine(NdkFlags.build(facet, toolchain, cpp = false, target).joinToString(" "))
         }
         val compileStampFile = objDir.resolve("compile.stamp")
-        if (readStamp(compileStampFile) != compileStamp) deleteTree(objDir)
-        Files.createDirectories(objDir)
+        if (readStamp(compileStampFile) != compileStamp) {
+            deleteTree(objDir)
+            Files.createDirectories(objDir)
+            // Now, not once everything has compiled: whatever is in here from this point on was made with these
+            // flags, so a build that fails or is cancelled part of the way keeps what it finished.
+            writeStamp(compileStampFile, compileStamp)
+        }
 
         val objects = ArrayList<Path>()
         val stale = units.filter { (source, key) ->
@@ -274,30 +305,40 @@ internal class NdkCompileTask(
         if (stale.isNotEmpty()) {
             ctx.logger()("ndk: compiling ${stale.size} of ${units.size} source(s) for $abi")
         }
-        for ((index, unit) in stale.withIndex()) {
-            val (source, key) = unit
-            ctx.checkCanceled()
+        var done = 0
+        var failed: Path? = null
+        val reported = HashSet<ClangDiagnostics.Located>()
+        if (stale.isNotEmpty()) ctx.progress.report(0.0, "Compiling ${stale.first().first.fileName}")
+        ToolPool.run(
+            stale, ToolPool.workers(), ctx::checkCanceled,
+            work = { (source, key), cancellation ->
+                val obj = objDir.resolve("$key.o")
+                val isCpp = source.extension.lowercase() != "c"
+                toolchain.compile(
+                    source, obj, cpp = isCpp,
+                    extraFlags = NdkFlags.build(facet, toolchain, isCpp, target),
+                    depFile = depFileFor(obj),
+                    abi = target,
+                    cancellation = cancellation,
+                )
+            },
+        ) { (source, key), compiled ->
+            done++
             // A real fraction rather than indeterminate: a native build is the slow part of an Android build
             // on a phone, and a bar that moves is the difference between waiting and wondering.
-            ctx.progress.report(index.toDouble() / (stale.size + 1), "Compiling ${source.fileName}")
-            val obj = objDir.resolve("$key.o")
-            val isCpp = source.extension.lowercase() != "c"
-            val compiled = toolchain.compile(
-                source, obj, cpp = isCpp,
-                extraFlags = NdkFlags.build(facet, toolchain, isCpp),
-                depFile = depFileFor(obj),
-                abi = target,
-            )
-            report(ctx, compiled.output, source)
+            ctx.progress.report(done.toDouble() / (stale.size + 1), "Compiled ${source.fileName}")
+            report(ctx, compiled.output, source, reported)
             if (!compiled.ok) {
                 // A failed compile can leave a partial object behind; without its dependency file the next
                 // build treats it as stale either way, but there is no reason to keep it.
+                val obj = objDir.resolve("$key.o")
                 runCatching { Files.deleteIfExists(obj); Files.deleteIfExists(depFileFor(obj)) }
                 ctx.logger()("ndk: failed to compile ${source.fileName}")
-                return TaskResult.Failed("ndk: ${source.fileName} did not compile")
+                if (failed == null) failed = source
             }
+            failed == null
         }
-        writeStamp(compileStampFile, compileStamp)
+        failed?.let { return TaskResult.Failed("ndk: ${it.fileName} did not compile") }
         units.forEach { (_, key) -> objects.add(objDir.resolve("$key.o")) }
         removeOrphanObjects(objDir, objects.toSet())
 
@@ -308,7 +349,7 @@ internal class NdkCompileTask(
             appendLine(version)
             objects.forEach { appendLine(it.toString()) }
             appendLine(facet.linkLibraries.joinToString(" "))
-            appendLine("cpp=$cpp stl=${facet.stl}")
+            appendLine("cpp=$cpp stl=${facet.stl} minSdk=${facet.minSdk}")
         }
         // Separate stamps: linking the program must not make the library look up to date, or the reverse.
         val linkStampFile = objDir.resolve(if (executable) "link-exe.stamp" else "link.stamp")
@@ -318,9 +359,16 @@ internal class NdkCompileTask(
         }
 
         ctx.progress.report(stale.size.toDouble() / (stale.size + 1), "Linking ${out.fileName}")
-        val linked = if (executable) toolchain.linkExecutable(objects, out, facet.linkLibraries, cpp = cpp, stl = facet.stl, abi = target)
-        else toolchain.linkShared(objects, out, facet.linkLibraries, cpp = cpp, stl = facet.stl, abi = target)
-        report(ctx, linked.output, null)
+        var link: NdkToolchain.ToolResult? = null
+        ToolPool.run(
+            listOf(out), workers = 1, ctx::checkCanceled,
+            work = { _, cancellation ->
+                if (executable) toolchain.linkExecutable(objects, out, facet.linkLibraries, cpp, facet.stl, target, facet.minSdk, cancellation)
+                else toolchain.linkShared(objects, out, facet.linkLibraries, cpp, facet.stl, target, facet.minSdk, cancellation)
+            },
+        ) { _, result -> link = result; true }
+        val linked = link ?: return TaskResult.Failed("ndk: ${out.fileName} did not link")
+        report(ctx, linked.output, null, reported)
         if (!linked.ok) {
             runCatching { Files.deleteIfExists(linkStampFile) }
             return TaskResult.Failed("ndk: ${out.fileName} did not link")
@@ -345,7 +393,7 @@ internal class NdkCompileTask(
             runCatching { Files.copy(runtime, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING) }
                 .onFailure { return TaskResult.Failed("ndk: could not package $CXX_SHARED: ${it.message}", it) }
             ctx.logger()("ndk: packaged $CXX_SHARED")
-        } else if (libDir.normalize() != moduleDir.resolve("src/main/jniLibs").normalize()) {
+        } else if (!writesToSources) {
             runCatching { Files.deleteIfExists(target) }
         }
         return null
@@ -384,48 +432,52 @@ internal class NdkCompileTask(
     }
 
     /**
-     * Surface the compiler's own output as structured diagnostics.
-     *
-     * The same parser the editor uses, so a build error and the squiggle on the same line say the same thing
-     * in the same words. Positions are relative to the file clang was given, which here is a real path
-     * rather than the editor's `<stdin>`.
+     * Surface the compiler's own output as structured diagnostics, each in the file and on the line clang named,
+     * which for an error in a header is the header. [seen] holds what this ABI's build already reported: every
+     * source that includes a broken header prints the same error.
      */
-    private fun report(ctx: TaskContext, output: String, source: Path?) {
+    private fun report(ctx: TaskContext, output: String, source: Path?, seen: MutableSet<ClangDiagnostics.Located>) {
         if (output.isBlank()) return
-        val text = source?.let { runCatching { it.toFile().readText() }.getOrNull() }
-        val parsed = text?.let {
-            runCatching { ClangDiagnostics.parse(output, it, bufferName = source.toString()) }.getOrNull()
-        }
-        if (parsed.isNullOrEmpty()) {
+        val parsed = if (source == null) emptyList() else runCatching { ClangDiagnostics.parseLocated(output) }.getOrDefault(emptyList())
+        if (parsed.isEmpty()) {
             // Nothing parseable: the linker's output, or a failure about the toolchain rather than the code.
             output.lineSequence().filter { it.isNotBlank() }.forEach { ctx.logger()("ndk: $it") }
             return
         }
         for (d in parsed) {
+            if (!seen.add(d)) continue
             ctx.diagnostics.report(
                 BuildDiagnostic(
-                    severity = if (d.severity == dev.ide.lang.dom.Severity.ERROR) BuildSeverity.ERROR
-                    else BuildSeverity.WARNING,
+                    severity = when (d.severity) {
+                        Severity.ERROR -> BuildSeverity.ERROR
+                        Severity.WARNING -> BuildSeverity.WARNING
+                        else -> BuildSeverity.INFO
+                    },
                     message = d.message,
+                    kind = DiagnosticKind.COMPILER,
                     source = "ndk",
-                    location = DiagnosticLocation(source?.toString() ?: module.dir.path),
+                    // The compiler ran in the source's directory, which a relative `-I` is named from.
+                    location = DiagnosticLocation(source!!.resolveSibling(d.path).normalize().toString(), d.line, d.column),
                 )
             )
         }
     }
 
-    /** A device that cannot compile is not a broken build; it is a build with no native part. */
-    private fun skip(ctx: TaskContext, why: String): TaskResult {
-        log.warn("ndk: skipping the native build — $why")
+    /**
+     * Fail the build: the module has C or C++ and none of it can be compiled here. An APK without the library
+     * would install and then crash in `System.loadLibrary`, a long way from the reason.
+     */
+    private fun cannotBuild(ctx: TaskContext, why: String): TaskResult {
+        log.warn("ndk: cannot build the native code: $why")
         ctx.diagnostics.report(
             BuildDiagnostic(
-                severity = BuildSeverity.WARNING,
-                message = "ndk: no native library was built — $why",
+                severity = BuildSeverity.ERROR,
+                message = "ndk: cannot build this module's native code: $why",
                 source = "ndk",
                 location = DiagnosticLocation(module.dir.path),
             )
         )
-        return TaskResult.Success
+        return TaskResult.Failed("ndk: $why")
     }
 
     private companion object {
