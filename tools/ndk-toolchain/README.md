@@ -165,7 +165,7 @@ Two GitHub workflows do the release, so nothing here has to be built on a deskto
 - **NDK plugin release** (`.github/workflows/ndk-plugin.yml`) runs when a CodeAssist release is published:
   it downloads the toolchain for the release commit's key, builds `assembleRelease` signed
   with the upload key (repository secrets), and attaches `CodeAssist-NDK-Plugin-<version>-<abi>.apk` for every
-  ABI. Its summary prints the `plugin_catalog` update for the Get plugins page. Run it by hand with a tag to
+  ABI. It then puts the release on the Get plugins page. Run it by hand with a tag to
   redo a release, or with no tag to only build.
 
 A release whose commit changed the toolchain's sources has no toolchain yet: the plugin job stops and says so.
