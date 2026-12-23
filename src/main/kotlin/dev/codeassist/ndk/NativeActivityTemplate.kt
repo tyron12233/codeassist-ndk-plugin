@@ -147,7 +147,7 @@ class NativeActivityTemplate : ProjectTemplate {
                     android:exported="true"
                     android:configChanges="orientation|keyboardHidden|screenSize">
 
-                    <!-- Which library to load. Must match libraryName in the [ndk] table. -->
+                    <!-- Which library to load. Must match the target in CMakeLists.txt. -->
                     <meta-data android:name="android.app.lib_name" android:value="$library" />
 
                     <intent-filter>
@@ -175,11 +175,12 @@ class NativeActivityTemplate : ProjectTemplate {
 
         - `app/src/main/cpp/$library.cpp` holds `android_main`, which the platform calls. There is no Java.
         - `AndroidManifest.xml` names `android.app.NativeActivity` and points `android.app.lib_name` at
-          `$library`. Renaming the library means changing both that line and `libraryName` below.
-        - The `[ndk]` table in `app/module.toml` is the native build configuration: source directories, ABIs,
-          the language standards (this project was created with `$standard`), the STL, optimization, extra
-          flags and the libraries to link. `nativeActivity = true` is what compiles the NDK's
-          `android_native_app_glue` in and puts its header on the include path.
+          `$library`. Renaming the library means changing that line and the target in `CMakeLists.txt`.
+        - `app/src/main/cpp/CMakeLists.txt` says what is built: the sources, the language standard (`$standard`) and the
+          libraries to link. The plugin reads it itself, and Android Studio can use the same file.
+          The script also builds the NDK's `android_native_app_glue` in, which is what calls `android_main`.
+        - The `[ndk]` table in `app/module.toml` points at that script and holds the rest: ABIs, the minimum
+          SDK, the C++ runtime (`stl`), optimization and extra compiler flags.
         - The `[android]` table beside it is the ordinary Android configuration, unchanged by this plugin.
 
         Errors appear in the editor as you type, reported by the same clang that builds the code, so the two

@@ -136,10 +136,10 @@ class NativeCppTemplate : ProjectTemplate {
         devices and packaged inside the NDK plugin, so nothing here needs a desktop.
 
         - `app/src/main/cpp/$library.$ext` is the implementation and `$library.h` is its public header.
-        - The `[ndk]` table in `app/module.toml` is the build configuration: source directories, ABIs, the
-          language standards (this project was created with `$standard`), the STL, optimization, extra flags
-          and the libraries to link. Everything in it has a default; the file spells them out so it says what
-          can be changed.
+        - `app/src/main/cpp/CMakeLists.txt` says what is built: the sources, the language standard (`$standard`) and the
+          libraries to link. The plugin reads it itself, and Android Studio can use the same file.
+        - The `[ndk]` table in `app/module.toml` points at that script and holds the rest: ABIs, the minimum
+          SDK, the C++ runtime (`stl`), optimization and extra compiler flags.
         - Building the project writes `app/build/intermediates/ndk/lib/arm64-v8a/lib$library.so`.
 
         Errors appear in the editor as you type, reported by the same clang that builds the code, so the two

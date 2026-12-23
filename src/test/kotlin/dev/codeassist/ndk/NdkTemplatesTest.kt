@@ -51,7 +51,7 @@ class NdkTemplatesTest {
     fun `the library template writes a header, a source and a readme, and nothing Android`() {
         val s = generate(NativeCppTemplate())
         assertEquals(
-            setOf("app/src/main/cpp/native-lib.h", "app/src/main/cpp/native-lib.cpp", "README.md"),
+            setOf("app/src/main/cpp/CMakeLists.txt", "app/src/main/cpp/native-lib.h", "app/src/main/cpp/native-lib.cpp", "README.md"),
             s.files.keys,
         )
         assertTrue(s.files.keys.none { it.endsWith("AndroidManifest.xml") }, "a plain library has no manifest")
@@ -63,8 +63,8 @@ class NdkTemplatesTest {
         assertEquals("app", module.name)
         assertEquals("java-lib", module.typeId)
         assertEquals(setOf("ndk"), module.facets.keys, "a plain library declares no [android] table")
-        assertEquals(false, module.facets.getValue("ndk")["nativeActivity"])
-        assertEquals(emptyList<String>(), module.facets.getValue("ndk")["linkLibraries"], "nothing Android is linked")
+        assertEquals("src/main/cpp/CMakeLists.txt", module.facets.getValue("ndk")["cmake"])
+        assertTrue("linkLibraries" !in module.facets.getValue("ndk"), "the script decides, so the table does not say")
     }
 
     /**
@@ -93,21 +93,21 @@ class NdkTemplatesTest {
     }
 
     @Test
-    fun `choosing C generates C, and the standard lands in the C key rather than the C++ one`() {
+    fun `choosing C generates C, and the standard is the C one`() {
         val s = generate(NativeCppTemplate(), "language" to "c", "standard" to "c11")
         assertTrue("app/src/main/cpp/native-lib.c" in s.files.keys, s.files.keys.toString())
         assertTrue("app/src/main/cpp/native-lib.cpp" !in s.files.keys, "the C project has no C++ file")
-        val ndk = s.module().facets.getValue("ndk")
-        assertEquals("c11", ndk["cStandard"])
-        assertEquals(NdkFacet().cppStandard, ndk["cppStandard"], "the other language keeps its default")
+        val script = s.files.getValue("app/src/main/cpp/CMakeLists.txt")
+        assertTrue("set(CMAKE_C_STANDARD 11)" in script, script)
+        assertTrue("set(CMAKE_CXX_STANDARD 17)" in script, "the other language keeps its default")
         assertTrue("#include <string>" !in s.files.getValue("app/src/main/cpp/native-lib.c"), "no C++ headers in C")
     }
 
     @Test
-    fun `choosing a C++ standard lands in the C++ key`() {
-        val ndk = generate(NativeCppTemplate(), "standard" to "c++20").module().facets.getValue("ndk")
-        assertEquals("c++20", ndk["cppStandard"])
-        assertEquals(NdkFacet().cStandard, ndk["cStandard"])
+    fun `choosing a C++ standard reaches the script`() {
+        val script = generate(NativeCppTemplate(), "standard" to "c++20").files.getValue("app/src/main/cpp/CMakeLists.txt")
+        assertTrue("set(CMAKE_CXX_STANDARD 20)" in script, script)
+        assertTrue("set(CMAKE_C_STANDARD 17)" in script, script)
     }
 
     // ---- the native activity ------------------------------------------------------------------------
@@ -117,6 +117,7 @@ class NdkTemplatesTest {
         val s = generate(NativeActivityTemplate(), "libraryName" to "game")
         assertEquals(
             setOf(
+                "app/src/main/cpp/CMakeLists.txt",
                 "app/src/main/cpp/game.cpp",
                 "app/src/main/AndroidManifest.xml",
                 "app/src/main/res/values/strings.xml",
@@ -131,11 +132,11 @@ class NdkTemplatesTest {
 
     @Test
     fun `the activity module is an android-app carrying both facets`() {
-        val module = generate(NativeActivityTemplate()).module()
+        val s = generate(NativeActivityTemplate())
+        val module = s.module()
         assertEquals("android-app", module.typeId)
         assertEquals(setOf("ndk", "android"), module.facets.keys)
-        assertEquals(true, module.facets.getValue("ndk")["nativeActivity"])
-        assertEquals(listOf("log", "android"), module.facets.getValue("ndk")["linkLibraries"])
+        assertTrue("-u ANativeActivity_onCreate" in s.files.getValue("app/src/main/cpp/CMakeLists.txt"))
         // The [android] table is another plugin's, written by name; these are the keys its codec reads.
         val android = module.facets.getValue("android")
         assertEquals("com.example.demo", android["namespace"])
@@ -163,6 +164,7 @@ class NdkTemplatesTest {
         assertTrue("""android:hasCode="false"""" in manifest, manifest)
         assertTrue("android.app.NativeActivity" in manifest)
         assertEquals("engine", s.module().facets.getValue("ndk")["libraryName"])
+        assertTrue("add_library(engine SHARED" in s.files.getValue("app/src/main/cpp/CMakeLists.txt"))
     }
 
     @Test
@@ -239,7 +241,6 @@ class NdkTemplatesTest {
         assertEquals("android-app", module.typeId)
         assertEquals(setOf("ndk", "android"), module.facets.keys)
         assertEquals("c++_static", module.facets.getValue("ndk")["stl"])
-        assertEquals(false, module.facets.getValue("ndk")["nativeActivity"])
     }
 
     // ---- the console app ----------------------------------------------------------------------------
@@ -247,35 +248,46 @@ class NdkTemplatesTest {
     @Test
     fun `the console template writes a main that Run will find, in a plain java-lib`() {
         val s = generate(NativeConsoleTemplate())
-        assertEquals(setOf("app/src/main/cpp/main.cpp", "README.md"), s.files.keys)
+        assertEquals(setOf("app/src/main/cpp/CMakeLists.txt", "app/src/main/cpp/main.cpp", "README.md"), s.files.keys)
         assertTrue(NativeMain.definesMain(s.files.getValue("app/src/main/cpp/main.cpp")), "Run looks for this main")
         val module = s.module()
         assertEquals("java-lib", module.typeId)
         assertEquals(setOf("ndk"), module.facets.keys)
-        assertEquals(emptyList<String>(), module.facets.getValue("ndk")["linkLibraries"])
+        assertTrue("add_executable(app " in s.files.getValue("app/src/main/cpp/CMakeLists.txt"))
     }
 
     @Test
     fun `choosing C writes main_c`() {
         val s = generate(NativeConsoleTemplate(), NdkTemplateSupport.LANGUAGE to NdkTemplateSupport.LANG_C)
-        assertEquals(setOf("app/src/main/cpp/main.c", "README.md"), s.files.keys)
+        assertEquals(setOf("app/src/main/cpp/CMakeLists.txt", "app/src/main/cpp/main.c", "README.md"), s.files.keys)
         assertTrue(NativeMain.definesMain(s.files.getValue("app/src/main/cpp/main.c")))
     }
-
-    private fun generate(
-        template: dev.ide.model.template.ProjectTemplate,
-        vararg args: Pair<String, String>,
-    ): RecordingScaffold {
-        val scaffold = RecordingScaffold()
-        template.generate(
-            scaffold,
-            TemplateArgs(
-                mapOf(TemplateArgs.NAME to "Demo", TemplateArgs.PACKAGE to "com.example.demo") + args,
-            ),
-        )
-        return scaffold
-    }
 }
+
+/** What a template writes, with [args] for its parameters. */
+internal fun generate(
+    template: dev.ide.model.template.ProjectTemplate,
+    vararg args: Pair<String, String>,
+): RecordingScaffold {
+    val scaffold = RecordingScaffold()
+    template.generate(
+        scaffold,
+        TemplateArgs(
+            mapOf(TemplateArgs.NAME to "Demo", TemplateArgs.PACKAGE to "com.example.demo") + args,
+        ),
+    )
+    return scaffold
+}
+
+/** Every template, in each language it offers. */
+internal val GENERATED: Map<String, () -> RecordingScaffold> = mapOf(
+    "template-library" to { generate(NativeCppTemplate(), "standard" to "c++20") },
+    "template-library-c" to { generate(NativeCppTemplate(), "language" to "c", "standard" to "c11") },
+    "template-activity" to { generate(NativeActivityTemplate(), "libraryName" to "game", "minSdk" to "24") },
+    "template-app" to { generate(NativeAppTemplate(), "standard" to "c++14") },
+    "template-console" to { generate(NativeConsoleTemplate()) },
+    "template-console-c" to { generate(NativeConsoleTemplate(), "language" to "c") },
+)
 
 /** The icon mapping, which the tree (through the engine) and the tabs (in the UI layer) both read. */
 class NdkFileIconsTest {

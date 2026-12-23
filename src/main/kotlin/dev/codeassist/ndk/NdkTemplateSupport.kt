@@ -96,6 +96,9 @@ internal object NdkTemplateSupport {
      * the store's registry. The `[ndk]` table is this plugin's own, so encoding it directly is the same
      * bytes with no lookup; the `[android]` table belongs to a plugin this one does not link against, and a
      * table it writes by name is the only way to reach it. Both are read back by their owners' codecs.
+     *
+     * [ndk] says what the native code needs, and it is written as a `CMakeLists.txt` that the `[ndk]` table points
+     * at: a library, or a program when [program] is set. The table keeps only the settings a script does not decide.
      */
     fun scaffoldModule(
         scaffold: ProjectScaffold,
@@ -103,7 +106,9 @@ internal object NdkTemplateSupport {
         moduleTypeId: String,
         ndk: NdkFacet,
         android: Map<String, Any?>? = null,
+        program: Boolean = false,
     ) {
+        val script = "${ndk.sourceDirs.first()}/CMakeLists.txt"
         scaffold.workspace.beginModification().apply {
             addProject(projectName, BuildSystemId.NATIVE, scaffold.rootDir)
             commit()
@@ -112,10 +117,56 @@ internal object NdkTemplateSupport {
             addModule(MODULE, scaffold.moduleType(moduleTypeId)).apply {
                 languageLevel = scaffold.languageLevel
                 for (dir in ndk.sourceDirs) addContentRoot("main", dir, setOf(ContentRole.SOURCE))
-                putFacetData(FacetData("ndk", NdkFacetCodec.encode(ndk)))
+                putFacetData(FacetData("ndk", NdkFacetCodec.encode(ndk.copy(cmake = script)) - SCRIPTED))
                 android?.let { putFacetData(FacetData("android", it)) }
             }
             commit()
+        }
+        scaffold.writeText("$MODULE/$script", cmakeScript(ndk, program))
+    }
+
+    /** The settings a CMake script takes over; left in the table they would look as if they did something. */
+    private val SCRIPTED = setOf(
+        "cppStandard", "cStandard", "includeDirs", "linkLibraries", "linkerFlags", "prebuiltLibraries", "nativeActivity",
+    )
+
+    /** A script that builds what [ndk] describes. It is as good for CMake itself, once the project is exported. */
+    internal fun cmakeScript(ndk: NdkFacet, program: Boolean): String = buildString {
+        val target = ndk.libraryName
+        val here = "\${CMAKE_CURRENT_SOURCE_DIR}"
+        appendLine("cmake_minimum_required(VERSION 3.22.1)")
+        appendLine("project(\"$target\" LANGUAGES C CXX)")
+        appendLine()
+        appendLine("set(CMAKE_CXX_STANDARD ${ndk.cppStandard.removePrefix("c++")})")
+        appendLine("set(CMAKE_CXX_EXTENSIONS OFF)")
+        appendLine("set(CMAKE_C_STANDARD ${ndk.cStandard.removePrefix("c")})")
+        appendLine("set(CMAKE_C_EXTENSIONS OFF)")
+        appendLine()
+        appendLine("# Every C and C++ file in this folder and the ones below it, so a new file is built without being listed.")
+        appendLine("file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS")
+        for (ext in listOf("c", "cc", "cpp", "cxx", "c++")) appendLine("    \"$here/*.$ext\"")
+        appendLine(")")
+        appendLine()
+        appendLine(if (program) "add_executable($target \${SOURCES})" else "add_library($target SHARED \${SOURCES})")
+        appendLine("target_include_directories($target PRIVATE \"$here\")")
+        val libraries = ndk.linkLibraries.toMutableList()
+        if (ndk.nativeActivity) {
+            val glue = "\${ANDROID_NDK}/sources/android/native_app_glue"
+            appendLine()
+            appendLine("# The NDK ships the glue between NativeActivity and android_main as source, to be built into the app.")
+            appendLine("add_library(native_app_glue STATIC \"$glue/android_native_app_glue.c\")")
+            appendLine("target_include_directories(native_app_glue PUBLIC \"$glue\")")
+            appendLine("# Android looks this function up by name. Nothing here calls it, so the linker is told to keep it.")
+            appendLine("target_link_options($target PRIVATE -u ANativeActivity_onCreate)")
+            libraries.add(0, "native_app_glue")
+        }
+        appendLine()
+        if (libraries.isEmpty()) {
+            appendLine("# To use a library, name it here: target_link_libraries($target PRIVATE m)")
+        } else {
+            appendLine("target_link_libraries($target PRIVATE")
+            libraries.forEach { appendLine("    $it") }
+            appendLine(")")
         }
     }
 

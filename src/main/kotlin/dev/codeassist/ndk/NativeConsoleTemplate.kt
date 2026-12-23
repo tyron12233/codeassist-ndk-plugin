@@ -51,6 +51,7 @@ class NativeConsoleTemplate : ProjectTemplate {
                 NdkFacet(libraryName = "app", linkLibraries = emptyList()),
                 standard,
             ),
+            program = true,
         )
 
         val file = if (cpp) "main.cpp" else "main.c"
@@ -99,9 +100,10 @@ class NativeConsoleTemplate : ProjectTemplate {
 
         - `app/src/main/cpp/$file` holds `main`. Add more `.c`/`.cpp` files and headers beside it; all of
           them are compiled and linked into the program.
-        - The `[ndk]` table in `app/module.toml` is the build configuration (this project was created with
-          `$standard`). `linkLibraries` adds `-l` libraries, `prebuiltLibraries` files you
-          already have, `includeDirs` header folders, `compilerFlags` and `linkerFlags` anything else.
+        - `app/src/main/cpp/CMakeLists.txt` says what is built: the sources, the language standard (`$standard`) and the
+          libraries to link. The plugin reads it itself, and Android Studio can use the same file.
+        - The `[ndk]` table in `app/module.toml` points at that script and holds the rest: ABIs, the minimum
+          SDK, the C++ runtime (`stl`), optimization and extra compiler flags.
         - The program runs in a terminal, so a prompt without a newline shows before it reads, as it would
           in a shell. Stop ends it.
     """.trimIndent() + "\n"

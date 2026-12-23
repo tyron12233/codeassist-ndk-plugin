@@ -25,7 +25,9 @@ class CMakeAgainstRealTest {
         val ndk = System.getenv("ANDROID_NDK_HOME")?.let { Paths.get(it) }
         val cmake = System.getenv("CMAKE_EXE")
         assumeTrue(ndk != null && cmake != null)
-        val fixtures = CMakeFixtures.ALL.map { (name, files) -> name to CMakeFixtures.write(Files.createDirectories(dir.resolve(name)), files) }
+        val fixtures = (CMakeFixtures.ALL + dev.codeassist.ndk.GENERATED.mapValues { (_, make) ->
+            make().files.filterKeys { "/cpp/" in it }.mapKeys { it.key.substringAfter("/cpp/") }
+        }).map { (name, files) -> name to CMakeFixtures.write(Files.createDirectories(dir.resolve(name)), files) }
         val real = System.getenv("CMAKE_PROJECTS").orEmpty().split(':').filter { it.isNotEmpty() }.map { entry ->
             // `target=folder`: a library somebody else wrote, used the way an app uses one.
             val (target, folder) = entry.split('=')

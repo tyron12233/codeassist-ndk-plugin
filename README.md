@@ -44,6 +44,9 @@ A module's native build is the `[ndk]` table of its `module.toml`. Every key has
 cmake = "src/main/cpp/CMakeLists.txt"
 ```
 
+New projects start with such a script. A module without the `cmake` setting is built from the `[ndk]` table alone, also
+when "Add C++ to Module" made it.
+
 The plugin reads the script itself; there is no CMake or ninja on the device. Every shared library the script declares
 is built and packaged, with the static, object and interface libraries they link. The settings `abis`, `minSdk`,
 `stl`, `optimization` and `compilerFlags` still apply, and the script decides the rest.
@@ -51,9 +54,9 @@ is built and packaged, with the static, object and interface libraries they link
 It covers variables, functions, conditions and loops, `add_subdirectory`, the `target_*` commands, imported libraries,
 `configure_file`, generator expressions, and the compiler checks (`check_symbol_exists` and its like). Two things
 are skipped with a line in the build log, since they rarely matter to a library: `add_custom_target` and
-`file(GENERATE)`. Anything else it does not do fails the build at its line: `add_custom_command`, `execute_process`, `try_compile`, downloads (`FetchContent` needs
-`-DFETCHCONTENT_SOURCE_DIR_<NAME>=`), and `find_package` for anything but `Threads`, `ZLIB` and packages found through
-`<Name>_DIR`.
+`file(GENERATE)`. Anything else it does not do fails the build at its line: `add_custom_command`, `execute_process`,
+`try_compile`, downloads (`FetchContent` needs `-DFETCHCONTENT_SOURCE_DIR_<NAME>=`), and `find_package` for anything but
+`Threads`, `ZLIB` and packages found through `<Name>_DIR`.
 
 ## Release
 

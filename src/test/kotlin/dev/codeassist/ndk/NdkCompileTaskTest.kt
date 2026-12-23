@@ -404,6 +404,38 @@ class NdkCompileTaskTest {
         assertEquals(before, Files.getLastModifiedTime(library("arm64-v8a", "libgame.so")), again.log.joinToString("\n"))
     }
 
+    @org.junit.jupiter.api.TestFactory
+    fun `a real NDK builds what each template writes`(): List<org.junit.jupiter.api.DynamicTest> = GENERATED.map { (name, make) ->
+        org.junit.jupiter.api.DynamicTest.dynamicTest(name) {
+            // A folder of its own, and nothing deleted: the toolchain here is links into the installed NDK.
+            if (moduleName == "app") {
+                realNdk()
+                val ndkGlue = Paths.get(System.getenv("ANDROID_NDK_HOME"), "sources/android/native_app_glue")
+                val glue = Files.createDirectories(dir.resolve("data/toolchain/native_app_glue"))
+                for (f in listOf("android_native_app_glue.c", "android_native_app_glue.h")) Files.copy(ndkGlue.resolve(f), glue.resolve(f))
+            }
+            val bin = Files.list(Paths.get(System.getenv("ANDROID_NDK_HOME"), "toolchains/llvm/prebuilt")).use { it.findFirst().get() }.resolve("bin")
+            moduleName = name
+            val made = make()
+            for ((file, text) in made.files) if (file.startsWith("app/")) {
+                Files.createDirectories(moduleDir.resolve(file.removePrefix("app/")).parent)
+                moduleDir.resolve(file.removePrefix("app/")).writeText(text)
+            }
+            // A file added later is built without the script naming it, whatever its extension.
+            moduleDir.resolve("src/main/cpp/more.c++").writeText("extern \"C\" int added_later() { return 1; }\n")
+            val facet = NdkFacetCodec.decode(made.module().facets.getValue("ndk"))
+            val program = "console" in name
+            val ctx = Ctx()
+            assertEquals(TaskResult.Success, run(facet, ctx, program = program), ctx.log.joinToString("\n") + ctx.reported)
+            val built = if (program) build.resolve("bin/arm64-v8a/app") else library("arm64-v8a", "lib${facet.libraryName}.so")
+            val symbols = ProcessBuilder("$bin/llvm-readelf", if (program) "--syms" else "--dyn-syms", built.toString())
+                .start().inputStream.readBytes().decodeToString()
+            if (!program) assertTrue(" added_later" in symbols, symbols)
+            if ("activity" in name) assertTrue(Regex("GLOBAL +DEFAULT +\\d+ ANativeActivity_onCreate").containsMatchIn(symbols), symbols)
+            if (program) assertEquals(TaskResult.Success, run(facet), "assembling a program module has nothing to package, and that is fine")
+        }
+    }
+
     @Test
     fun `the editor gives a file the flags its target has and a header those of its neighbour`() {
         src.resolve("a.cpp").writeText("int a;"); Files.createDirectories(src.resolve("lib")).resolve("b.cpp").writeText("int b;")
